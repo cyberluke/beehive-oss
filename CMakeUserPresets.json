@@ -3,7 +3,10 @@
   "configurePresets": [
     {
       "name": "oss-release",
-      "inherits": [ "base", "release" ],
+      "inherits": [
+        "base",
+        "release"
+      ],
       "displayName": "CyberLuke's Beehive OSS (CPU + Vulkan + CUDA)",
       "description": "Unified Open Source Edition release: CPU variants, Vulkan and CUDA in one distribution.",
       "binaryDir": "${sourceDir}/build-oss-release",
@@ -22,13 +25,15 @@
         "GGML_BACKEND_DL": "ON",
         "GGML_CCACHE": "OFF",
         "GGML_NATIVE": "ON",
-        "LLAMA_LLGUIDANCE": "ON",
+        "LLAMA_LLGUIDANCE": "OFF",
         "OPENSSL_ROOT_DIR": "C:/Program Files/OpenSSL-Win64",
         "LLAMA_BUILD_TESTS": "OFF",
         "LLAMA_BUILD_EXAMPLES": "OFF",
         "LLAMA_BUILD_TOOLS": "ON",
         "LLAMA_BUILD_SERVER": "ON",
-        "LLAMA_BUILD_APP": "ON"
+        "LLAMA_BUILD_APP": "ON",
+        "LLAMA_BUILD_UI": "OFF",
+        "LLAMA_USE_PREBUILT_UI": "OFF"
       }
     }
   ],
@@ -42,7 +47,6 @@
         "llama-bench",
         "llama-quantize",
         "llama-tokenize",
-        "llama-gguf",
         "llama-gguf-split",
         "llama-perplexity",
         "llama-mtmd-cli",

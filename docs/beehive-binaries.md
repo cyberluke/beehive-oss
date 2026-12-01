@@ -15,9 +15,7 @@ upstream-compatible (`llama-server`, `llama-cli`, ...), so existing build comman
 | `llama-quantize` | `beehive-quantize` |
 | `llama-tokenize` | `beehive-tokenize` |
 | `llama-imatrix` | `beehive-imatrix` |
-| `llama-gguf` | `beehive-gguf` |
 | `llama-gguf-split` | `beehive-gguf-split` |
-| `llama-gguf-hash` | `beehive-gguf-hash` |
 | `llama-mtmd-cli` | `beehive-mtmd-cli` |
 | `llama-mtmd-debug` | `beehive-mtmd-debug` |
 | `llama-*` (other tools) | `beehive-*` |

@@ -115,7 +115,7 @@ used by the native runtime.
 | `beehive-quantize` | GGUF quantization |
 | `beehive-tokenize` | Tokenizer utility |
 | `beehive-perplexity` | Perplexity/KLD measurement |
-| `beehive-gguf`, `beehive-gguf-split`, `beehive-gguf-hash` | GGUF utilities |
+| `beehive-gguf-split` | GGUF split utility |
 | `beehive-mtmd-cli` | Multimodal image/audio CLI |
 | `beehive` | Unified command dispatcher |
 
