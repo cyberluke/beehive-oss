@@ -29,6 +29,18 @@ contains only the Open Source Edition.
 - Distribution: Windows x64, unified CPU variants + Vulkan + CUDA
 
 
+## Hardware compatibility
+
+Verified for this Windows x64 release: Intel Core Ultra 9 (CPU), NVIDIA RTX 4090 (CUDA),
+and NVIDIA RTX 4090 (Vulkan). The CUDA build embeds `sm_89` device code; other NVIDIA
+architectures require rebuilding with the matching `CMAKE_CUDA_ARCHITECTURES` value.
+Other Vulkan devices are build-compatible and expected to work, but were not physically
+validated in this release.
+
+The server is API-first: the embedded web UI is intentionally omitted. Health, metrics,
+OpenAI-compatible chat/completions, streaming, tools and structured generation are the
+supported interfaces.
+
 ## Requirements
 
 - Windows 10/11 x64 for the shipped unified build.
