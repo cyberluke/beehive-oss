@@ -1,0 +1,33 @@
+Aion 1.0 Instruct integration notices
+=====================================
+
+Base model
+----------
+Microsoft Aion-1.0-Instruct-2.3B
+Copyright (c) Microsoft Corporation.
+Licensed under the MIT License; see licenses/LICENSE-AION.
+
+Architecture patch
+------------------
+AtomicChat/Aion-1.0-Instruct-2.3B-GGUF
+File: aion-port.patch
+Repository revision: e6e2c239ebfcf3b3d6dd084ee104a965d5000e7e
+Patch SHA-256: 6ef3d54edefbc28ceee5bc14f3b8048a8771577c0800c6427acdf706a889e8b
+Patch base: llama.cpp bafa0420c1e57edf04d71587d32fe57d45df7b95
+
+The patch is retained verbatim at aion-patches/aion-port.patch for provenance.
+It is not compiled at build time. The adapted implementation lives in
+src/models/aion.cpp, src/llama-arch.{h,cpp}, src/llama-model.cpp,
+src/models/models.h, conversion/aion.py, gguf-py/gguf/constants.py and
+tests/test-llama-archs.cpp.
+
+Abliterated derivative model
+----------------------------
+OpenIntelligenceNet/Aion-1.0-Instruct-2.3B-Abliterated-Extreme-GGUF
+Repository revision: ec78c8eb01c477df2b545a4aed14ea9d9bc82c1a
+Q8_0 file SHA-256: 6408b43d8b56b4d94d95b590e4abb51e6cbcf56f48379c81e2bb5dfc88c5a2ec
+
+The abliterated derivative is a third-party modification of the Microsoft
+model. Its repository carries its own model card and notices. Nothing in this
+repository endorses or redistributes the derivative weights; only the integration
+code and provenance are recorded here.
