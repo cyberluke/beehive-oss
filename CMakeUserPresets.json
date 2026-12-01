@@ -1,0 +1,54 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "oss-release",
+      "inherits": [ "base", "release" ],
+      "displayName": "CyberLuke's Beehive OSS (CPU + Vulkan + CUDA)",
+      "description": "Unified Open Source Edition release: CPU variants, Vulkan and CUDA in one distribution.",
+      "binaryDir": "${sourceDir}/build-oss-release",
+      "cacheVariables": {
+        "BEEHIVE_EDITION": "oss",
+        "GGML_CUDA": "ON",
+        "GGML_VULKAN": "ON",
+        "CMAKE_CUDA_COMPILER": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.3/bin/nvcc.exe",
+        "CMAKE_CUDA_ARCHITECTURES": "89-real",
+        "GGML_CUDA_FA": "ON",
+        "GGML_CUDA_FA_ALL_QUANTS": "OFF",
+        "GGML_CUDA_KVARN": "ON",
+        "GGML_CUDA_GRAPHS": "ON",
+        "GGML_CUDA_COMPRESSION_MODE": "size",
+        "GGML_CPU_ALL_VARIANTS": "ON",
+        "GGML_BACKEND_DL": "ON",
+        "GGML_CCACHE": "OFF",
+        "GGML_NATIVE": "ON",
+        "LLAMA_LLGUIDANCE": "ON",
+        "OPENSSL_ROOT_DIR": "C:/Program Files/OpenSSL-Win64",
+        "LLAMA_BUILD_TESTS": "OFF",
+        "LLAMA_BUILD_EXAMPLES": "OFF",
+        "LLAMA_BUILD_TOOLS": "ON",
+        "LLAMA_BUILD_SERVER": "ON",
+        "LLAMA_BUILD_APP": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "oss-release",
+      "configurePreset": "oss-release",
+      "targets": [
+        "llama-server",
+        "llama-cli",
+        "llama-bench",
+        "llama-quantize",
+        "llama-tokenize",
+        "llama-gguf",
+        "llama-gguf-split",
+        "llama-perplexity",
+        "llama-mtmd-cli",
+        "llama-app"
+      ],
+      "jobs": 16
+    }
+  ]
+}

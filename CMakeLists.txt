@@ -22,6 +22,18 @@ endif()
 
 message(STATUS "llama.cpp version: ${LLAMA_VERSION}")
 
+# ---- Beehive edition ---------------------------------------------------------
+# This source tree is the public Open Source Edition. Premium is built from the
+# private CyberLuke repository; it is intentionally not present here.
+set(BEEHIVE_EDITION "oss" CACHE STRING "Beehive edition (oss)")
+set_property(CACHE BEEHIVE_EDITION PROPERTY STRINGS oss premium)
+if(NOT BEEHIVE_EDITION STREQUAL "oss")
+    message(FATAL_ERROR
+        "BEEHIVE_EDITION=${BEEHIVE_EDITION} is not available in the Open Source tree. "
+        "Build the Premium edition from its private source distribution.")
+endif()
+message(STATUS "Beehive edition: ${BEEHIVE_EDITION}")
+
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)
 
@@ -287,6 +299,49 @@ option(LLAMA_BUILD_MTMD "llama: build tools/mtmd library standalone" OFF)
 if (LLAMA_BUILD_MTMD AND NOT (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS))
     add_subdirectory(tools/mtmd)
 endif()
+
+# ---- Beehive binary branding -------------------------------------------------
+# Rename every executable and private implementation library whose output name
+# starts with "llama" to the Beehive prefix (llama-server -> beehive-server,
+# llama -> beehive, llama-server-impl -> beehive-server-impl, ...). Target names
+# stay unchanged so internal dependencies and install rules keep resolving; only
+# the produced files are branded. The public C API libraries (llama.dll and
+# llama-common.dll) keep their upstream ABI names for external consumers.
+function(beehive_collect_targets out dir)
+    get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    foreach(subdir IN LISTS subdirs)
+        beehive_collect_targets(${out} "${subdir}")
+    endforeach()
+    get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    set(${out} ${${out}} ${targets} PARENT_SCOPE)
+endfunction()
+
+beehive_collect_targets(BEEHIVE_ALL_TARGETS "${CMAKE_CURRENT_SOURCE_DIR}")
+
+foreach(beehive_target IN LISTS BEEHIVE_ALL_TARGETS)
+    if(NOT TARGET ${beehive_target})
+        continue()
+    endif()
+    get_target_property(beehive_target_type ${beehive_target} TYPE)
+    if(NOT (beehive_target_type STREQUAL "EXECUTABLE" OR
+            beehive_target_type STREQUAL "SHARED_LIBRARY" OR
+            beehive_target_type STREQUAL "MODULE_LIBRARY"))
+        continue()
+    endif()
+    get_target_property(beehive_target_output ${beehive_target} OUTPUT_NAME)
+    if(NOT beehive_target_output)
+        set(beehive_target_output ${beehive_target})
+    endif()
+    if(NOT beehive_target_type STREQUAL "EXECUTABLE" AND
+       (beehive_target_output STREQUAL "llama" OR beehive_target_output STREQUAL "llama-common"))
+        continue()
+    endif()
+    if(beehive_target_output MATCHES "^llama")
+        string(REGEX REPLACE "^llama" "beehive" beehive_target_output "${beehive_target_output}")
+        set_target_properties(${beehive_target} PROPERTIES OUTPUT_NAME "${beehive_target_output}")
+        message(STATUS "beehive: target ${beehive_target} -> ${beehive_target_output}")
+    endif()
+endforeach()
 
 #
 # install
