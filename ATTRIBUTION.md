@@ -26,6 +26,13 @@ Reference implementation used for the native architecture: `modeling_aion_instru
 (revision `28902cbfd9f4e0347d6c853aa1301f5d559b2fc0`). See `licenses/LICENSE-AION` and
 `licenses/NOTICE-AION`.
 
+## LLGuidance
+
+LLGuidance, Copyright (c) Microsoft Corporation. MIT License. See `licenses/LICENSE-LLGUIDANCE`.
+Pinned dependency: https://github.com/guidance-ai/llguidance v1.0.1,
+commit `d795912fedc7d393de740177ea9ea761e7905774`. It provides the constrained/structured
+generation backend used by the existing upstream sampler integration.
+
 ## AtomicChat Aion port patch
 
 The architecture patch `aion-port.patch` from

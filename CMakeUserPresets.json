@@ -25,7 +25,7 @@
         "GGML_BACKEND_DL": "ON",
         "GGML_CCACHE": "OFF",
         "GGML_NATIVE": "ON",
-        "LLAMA_LLGUIDANCE": "OFF",
+        "LLAMA_LLGUIDANCE": "ON",
         "OPENSSL_ROOT_DIR": "C:/Program Files/OpenSSL-Win64",
         "LLAMA_BUILD_TESTS": "OFF",
         "LLAMA_BUILD_EXAMPLES": "OFF",

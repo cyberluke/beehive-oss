@@ -34,6 +34,21 @@ if(NOT BEEHIVE_EDITION STREQUAL "oss")
 endif()
 message(STATUS "Beehive edition: ${BEEHIVE_EDITION}")
 
+set(BEEHIVE_PRODUCT_VERSION   "0.1.0-oss" CACHE STRING "Beehive product version")
+set(BEEHIVE_UPSTREAM_VERSION  "0.5.0" CACHE STRING "Upstream BeeLlama.cpp engine version")
+set(BEEHIVE_UPSTREAM_REVISION "ac9c54dfeab0a240fb7608478bf2bb9468882c5f" CACHE STRING "Upstream BeeLlama.cpp revision")
+message(STATUS "Beehive product version: ${BEEHIVE_PRODUCT_VERSION}")
+
+string(REGEX MATCH "^([0-9]+)[.]([0-9]+)[.]([0-9]+)" _beehive_version_match "${BEEHIVE_PRODUCT_VERSION}")
+set(BEEHIVE_VERSION_MAJOR ${CMAKE_MATCH_1})
+set(BEEHIVE_VERSION_MINOR ${CMAKE_MATCH_2})
+set(BEEHIVE_VERSION_PATCH ${CMAKE_MATCH_3})
+if(_beehive_version_match STREQUAL "")
+    set(BEEHIVE_VERSION_MAJOR 0)
+    set(BEEHIVE_VERSION_MINOR 0)
+    set(BEEHIVE_VERSION_PATCH 0)
+endif()
+
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)
 
@@ -318,6 +333,15 @@ endfunction()
 
 beehive_collect_targets(BEEHIVE_ALL_TARGETS "${CMAKE_CURRENT_SOURCE_DIR}")
 
+if(WIN32 AND MSVC)
+    enable_language(RC)
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/beehive-version.rc.in"
+        "${CMAKE_BINARY_DIR}/beehive-version.rc"
+        @ONLY
+    )
+endif()
+
 foreach(beehive_target IN LISTS BEEHIVE_ALL_TARGETS)
     if(NOT TARGET ${beehive_target})
         continue()
@@ -327,6 +351,9 @@ foreach(beehive_target IN LISTS BEEHIVE_ALL_TARGETS)
             beehive_target_type STREQUAL "SHARED_LIBRARY" OR
             beehive_target_type STREQUAL "MODULE_LIBRARY"))
         continue()
+    endif()
+    if(WIN32 AND MSVC AND beehive_target MATCHES "^llama")
+        target_sources(${beehive_target} PRIVATE "${CMAKE_BINARY_DIR}/beehive-version.rc")
     endif()
     get_target_property(beehive_target_output ${beehive_target} OUTPUT_NAME)
     if(NOT beehive_target_output)

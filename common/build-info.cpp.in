@@ -11,6 +11,11 @@ char const * LLAMA_COMPILER = "@BUILD_COMPILER@";
 char const * LLAMA_BUILD_TARGET = "@BUILD_TARGET@";
 int LLAMA_BUILD_DIRTY = @LLAMA_BUILD_DIRTY@;
 
+char const * BEEHIVE_PRODUCT_VERSION   = "@BEEHIVE_PRODUCT_VERSION@";
+char const * BEEHIVE_EDITION           = "@BEEHIVE_EDITION@";
+char const * BEEHIVE_UPSTREAM_VERSION  = "@BEEHIVE_UPSTREAM_VERSION@";
+char const * BEEHIVE_UPSTREAM_REVISION = "@BEEHIVE_UPSTREAM_REVISION@";
+
 int llama_build_number(void) {
     return LLAMA_BUILD_NUMBER;
 }
@@ -35,6 +40,9 @@ const char * llama_build_info(void) {
 void llama_print_build_info(const char * llama_version, FILE * stream) {
     fprintf(stream, "version: %s (build %d, commit %s%s)\n",
             llama_version, llama_build_number(), llama_commit(), LLAMA_BUILD_DIRTY ? "-dirty" : "");
+    fprintf(stream, "beehive: %s (%s edition; upstream %s @ %s; source %s%s)\n",
+            BEEHIVE_PRODUCT_VERSION, BEEHIVE_EDITION, BEEHIVE_UPSTREAM_VERSION, BEEHIVE_UPSTREAM_REVISION,
+            llama_commit(), LLAMA_BUILD_DIRTY ? "-dirty" : "");
     fprintf(stream, "built with %s for %s\n", llama_compiler(), llama_build_target());
     fprintf(stream, "ggml op count: %d\n", GGML_OP_COUNT);
 }

@@ -13,12 +13,21 @@ CyberLuke's Beehive Open Source Edition is a focused, independently buildable in
 - Inherited BeeLlama optimizations: KVarN KV-cache compression, standard low-bit KV formats,
   speculative decoding, prompt-cache reuse, quantization tools and the OpenAI-compatible server.
 - Existing upstream multimodal image/audio inference through `mtmd`.
+- Structured generation with llguidance and JSON Schema (upstream integration, pinned v1.0.1).
 - Consistently branded executables: `beehive-server`, `beehive-cli`, `beehive-bench`,
   `beehive-quantize`, `beehive-tokenize`, and the rest of the Beehive tool set.
 
 The Premium edition (multi-model orchestration, cross-model deduplication, temporal media analysis,
 native capability adapters and proprietary CPU work) is a separate private product. This repository
 contains only the Open Source Edition.
+
+## Release identity
+
+- Beehive product version: **0.1.0-oss**
+- Edition: **Open Source**
+- Upstream engine: **BeeLlama.cpp 0.5.0** (`ac9c54dfeab0a240fb7608478bf2bb9468882c5f`)
+- Distribution: Windows x64, unified CPU variants + Vulkan + CUDA
+
 
 ## Requirements
 
