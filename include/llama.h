@@ -628,6 +628,27 @@ extern "C" {
     // TODO: deprecate and make part of llama_backend_init()
     LLAMA_API void llama_numa_init(enum ggml_numa_strategy numa);
 
+    struct llama_cpu_topology_info {
+        bool     is_hybrid;          // true when CPU has distinct performance/efficiency core classes
+        bool     pinned_to_p_cores;  // true if process affinity is actively pinned to performance cores
+        int32_t  p_cores_physical;   // physical performance cores (0 if homogeneous/unknown)
+        int32_t  p_cores_logical;    // logical performance-core threads (0 if homogeneous/unknown)
+        int32_t  e_cores_physical;   // physical efficiency cores (0 if homogeneous/unknown)
+        int32_t  e_cores_logical;    // logical efficiency-core threads (0 if homogeneous/unknown)
+        uint64_t p_core_mask;        // group-0 bitmask of performance-core logical processors
+        uint64_t active_mask;        // active process affinity mask (group 0)
+    };
+
+    // Detect hybrid CPU topology (P-cores vs E-cores) and, when hybrid, pin the process to P-cores.
+    // Safe and idempotent; returns true if pinned, false if homogeneous or opted out (BEEHIVE_PIN_P_CORES=0).
+    LLAMA_API bool llama_cpu_pin_performance_cores(void);
+
+    // Restore the process affinity mask captured before llama_cpu_pin_performance_cores().
+    LLAMA_API void llama_cpu_restore_process_affinity(void);
+
+    // Query detected hybrid CPU topology and active pinning state.
+    LLAMA_API struct llama_cpu_topology_info llama_cpu_get_topology_info(void);
+
     // Optional: an auto threadpool gets created in ggml if not passed explicitly
     LLAMA_API void llama_attach_threadpool(
             struct llama_context * ctx,

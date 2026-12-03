@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
+#include "llama-hybrid-cpu.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -4856,8 +4857,8 @@ llama_context_params llama_context_default_params() {
         /*.n_rs_seq                    =*/ 0,
         /*.n_outputs_max               =*/ 0,
         /*.n_outputs_max_per_seq       =*/ 1,
-        /*.n_threads                   =*/ int32_t(std::max(1u, std::thread::hardware_concurrency())),
-        /*.n_threads_batch             =*/ int32_t(std::max(1u, std::thread::hardware_concurrency())),
+        /*.n_threads                   =*/ llama_cpu_default_n_threads_impl(),
+        /*.n_threads_batch             =*/ llama_cpu_default_n_threads_impl(),
         /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
         /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
         /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,

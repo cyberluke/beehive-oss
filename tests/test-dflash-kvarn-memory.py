@@ -6,7 +6,7 @@ python tests/test-dflash-kvarn-memory.py --server build/bin/llama-server \
 Uses fresh servers per cache pair. Does not download models or require Hub access.
 
 Image-position/acceptance regression with Qwen3.8-27B-UD-IQ4_XS and
-Qwen3.8-27B-DFlash2-Q4_K_M: add matching --mmproj, --image media/llama1-icon.png,
+Qwen3.8-27B-DFlash2-Q4_K_M: add matching --mmproj, --image media/beehive-icon.png,
 --profiles q8_0 kvarn6 --prompt-repeats 20 --predict 256 --min-draft-acceptance 0.5
 --instruction "Ignore the image if present. Write the integers from 1 through 100
 in ascending order, separated by commas. Do not explain."

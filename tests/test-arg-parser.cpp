@@ -82,7 +82,9 @@ static void unset_test_env(const char * name) {
 
 static void test(void) {
     common_params params;
-    const int logical_threads = int(std::max(1u, std::thread::hardware_concurrency()));
+    const auto topo = llama_cpu_get_topology_info();
+    const int hw_threads = int(std::max(1u, std::thread::hardware_concurrency()));
+    const int logical_threads = (topo.is_hybrid && topo.p_cores_logical > 0) ? topo.p_cores_logical : hw_threads;
     assert(common_cpu_get_num_math() == logical_threads);
     common_cpu_params automatic;
     postprocess_cpu_params(automatic, nullptr);

@@ -335,9 +335,15 @@ beehive_collect_targets(BEEHIVE_ALL_TARGETS "${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(WIN32 AND MSVC)
     enable_language(RC)
+    set(BEEHIVE_APP_ICON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/media/beehive.ico")
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/beehive-version.rc.in"
         "${CMAKE_BINARY_DIR}/beehive-version.rc"
+        @ONLY
+    )
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/beehive-app-icon.rc.in"
+        "${CMAKE_BINARY_DIR}/beehive-app-icon.rc"
         @ONLY
     )
 endif()
@@ -354,6 +360,9 @@ foreach(beehive_target IN LISTS BEEHIVE_ALL_TARGETS)
     endif()
     if(WIN32 AND MSVC AND beehive_target MATCHES "^llama")
         target_sources(${beehive_target} PRIVATE "${CMAKE_BINARY_DIR}/beehive-version.rc")
+        if(beehive_target_type STREQUAL "EXECUTABLE")
+            target_sources(${beehive_target} PRIVATE "${CMAKE_BINARY_DIR}/beehive-app-icon.rc")
+        endif()
     endif()
     get_target_property(beehive_target_output ${beehive_target} OUTPUT_NAME)
     if(NOT beehive_target_output)

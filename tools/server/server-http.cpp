@@ -150,7 +150,7 @@ bool server_http_context::init(const common_params & params) {
     pimpl->n_threads_http = params.n_threads_http;
     if (pimpl->n_threads_http < 1) {
         // +4 threads for monitoring, health and MCP.
-        pimpl->n_threads_http = std::max(params.n_parallel + 4, static_cast<int32_t>(std::thread::hardware_concurrency() - 1));
+        pimpl->n_threads_http = std::max(params.n_parallel + 4, common_cpu_get_num_math() - 1);
     }
     SRV_TRC("using %d threads for HTTP server\n", pimpl->n_threads_http);
     return true;

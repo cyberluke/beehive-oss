@@ -5,6 +5,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-hybrid-cpu.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -120,6 +121,13 @@ const char * llama_version(void) {
 }
 
 void llama_backend_init(void) {
+    if (llama_cpu_pin_performance_cores()) {
+        const auto topo = llama_cpu_get_topology_info();
+        LLAMA_LOG_INFO("%s: hybrid CPU detected (%d P-cores/%d threads, %d E-cores); pinned process to P-cores (mask=0x%llx)\n",
+                __func__, topo.p_cores_physical, topo.p_cores_logical, topo.e_cores_physical,
+                (unsigned long long) topo.active_mask);
+    }
+
     ggml_time_init();
 
     // needed to initialize f16 tables

@@ -15,11 +15,13 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -132,7 +134,28 @@ common_time_meas::~common_time_meas() {
 // CPU utils
 //
 
+static bool common_p_core_pinning_enabled() {
+    auto is_off = [](const char * val) -> bool {
+        if (!val || !*val) {
+            return false;
+        }
+        std::string s(val);
+        for (char & c : s) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return s == "0" || s == "false" || s == "off" || s == "no";
+    };
+    return !is_off(std::getenv("BEEHIVE_PIN_P_CORES")) &&
+           !is_off(std::getenv("LLAMA_PIN_P_CORES"));
+}
+
 int32_t common_cpu_get_num_physical_cores() {
+    if (common_p_core_pinning_enabled()) {
+        const auto topo = llama_cpu_get_topology_info();
+        if (topo.is_hybrid && topo.p_cores_physical > 0) {
+            return topo.p_cores_physical;
+        }
+    }
 #if defined(_AIX)
     int32_t logical_cpus = _system_configuration.ncpus;
     int32_t smt_threads = _system_configuration.smt_threads;
@@ -208,6 +231,12 @@ int32_t common_cpu_get_num_physical_cores() {
  * thread counts remain authoritative at the option parsing boundary.
  */
 int32_t common_cpu_get_num_math() {
+    if (common_p_core_pinning_enabled()) {
+        const auto topo = llama_cpu_get_topology_info();
+        if (topo.is_hybrid && topo.p_cores_logical > 0) {
+            return topo.p_cores_logical;
+        }
+    }
     const unsigned int threads = std::thread::hardware_concurrency();
     return threads > 0 ? static_cast<int32_t>(threads) : 1;
 }
@@ -285,6 +314,22 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (cpuparams.cpumask[i]) {
             n_set++;
+        }
+    }
+
+    if (cpuparams.mask_valid) {
+        const auto topo = llama_cpu_get_topology_info();
+        if (topo.pinned_to_p_cores && topo.p_core_mask != 0) {
+            bool requests_non_p_core = false;
+            for (int32_t i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
+                if (cpuparams.cpumask[i] && ((topo.p_core_mask & (1ULL << i)) == 0)) {
+                    requests_non_p_core = true;
+                    break;
+                }
+            }
+            if (requests_non_p_core) {
+                llama_cpu_restore_process_affinity();
+            }
         }
     }
 
@@ -373,6 +418,8 @@ void common_init() {
     SetConsoleCP(CP_UTF8);
 #endif
 
+    llama_cpu_pin_performance_cores();
+
     common_log_set_prefix(common_log_main(), true);
     common_log_set_timestamps(common_log_main(), true);
 
@@ -413,9 +460,21 @@ std::string common_params_get_system_info(const common_params & params) {
 #if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
     DWORD logicalProcessorCount = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    os << " / " << logicalProcessorCount << " | " << llama_print_system_info();
+    const auto topo = llama_cpu_get_topology_info();
+    if (topo.is_hybrid && topo.pinned_to_p_cores) {
+        os << " / " << topo.p_cores_logical << " P-cores (" << logicalProcessorCount << " total)";
+    } else {
+        os << " / " << logicalProcessorCount;
+    }
+    os << " | " << llama_print_system_info();
 #else
-    os << " / " << std::thread::hardware_concurrency() << " | " << llama_print_system_info();
+    const auto topo = llama_cpu_get_topology_info();
+    if (topo.is_hybrid && topo.pinned_to_p_cores) {
+        os << " / " << topo.p_cores_logical << " P-cores (" << std::thread::hardware_concurrency() << " total)";
+    } else {
+        os << " / " << std::thread::hardware_concurrency();
+    }
+    os << " | " << llama_print_system_info();
 #endif
 
     return os.str();
