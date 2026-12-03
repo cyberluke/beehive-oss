@@ -47,6 +47,15 @@ are third-party derivatives of the Microsoft model. Their model cards, licenses 
 with their repositories. This repository contains architecture support and conversion code only; it
 does not distribute model weights.
 
+## Windows runtime libraries
+
+The Windows distributions include redistributable runtime DLLs required by the CPU variants:
+`libomp140.x86_64.dll` (LLVM OpenMP runtime, Apache-2.0 WITH LLVM-exception), and the
+Microsoft Visual C++ runtime (`vcomp140.dll`, `msvcp140.dll`, `vcruntime140.dll`,
+`concrt140.dll`) under the Microsoft Visual Studio redistributable terms. They are included
+only to make the unified CPU + Vulkan + CUDA distribution run without a separate toolchain
+installation.
+
 ## CyberLuke's Beehive contributions
 
 Aion native integration, Beehive executable branding and the unified OSS release profile are

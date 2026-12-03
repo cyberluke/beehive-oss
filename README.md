@@ -31,11 +31,24 @@ contains only the Open Source Edition.
 
 ## Hardware compatibility
 
-Verified for this Windows x64 release: Intel Core Ultra 9 (CPU), NVIDIA RTX 4090 (CUDA),
-and NVIDIA RTX 4090 (Vulkan). The CUDA build embeds `sm_89` device code; other NVIDIA
-architectures require rebuilding with the matching `CMAKE_CUDA_ARCHITECTURES` value.
-Other Vulkan devices are build-compatible and expected to work, but were not physically
-validated in this release.
+The Windows x64 release is built universal where the toolchains allow it:
+
+- **CPU:** 14 runtime-selected variants — x64 baseline, SSE4.2, Sandy Bridge, Ivy Bridge,
+  Piledriver, Haswell (AVX2/FMA/F16C), Skylake-X, Cannon Lake, Cascade Lake (AVX-512 VNNI),
+  Ice Lake, Cooper Lake (AVX-512 BF16), Zen 4, Alder Lake (AVX-VNNI), and Sapphire Rapids
+  (**AMX-TILE + AMX-INT8**).
+- **CUDA modern (`cu133`):** native SASS for `sm_86`, `sm_89`, `sm_120a`, `sm_121a`, plus
+  `compute_75`, `compute_80` and `compute_90` PTX; Turing through Blackwell.
+- **CUDA legacy (`cu124`):** native SASS for `sm_61` (GTX 1050 Ti / Pascal), `sm_86`, `sm_89`,
+  plus PTX for `compute_50`, `compute_70`, `compute_75`, `compute_80` and `compute_90`;
+  Maxwell/Pascal through Hopper.
+- **Vulkan:** any Vulkan 1.2+ device. NVIDIA RTX 4090 was physically verified; Intel integrated
+  and other devices are build-compatible but were not all physically validated.
+- **CPU-only:** works without CUDA or Vulkan; the runtime selects the best CPU variant.
+
+Use the `cu133` archive for Turing/Ampere/Ada/Blackwell, and the `cu124` archive for
+Maxwell/Pascal/GTX 1050 Ti or for a single archive that also covers Ampere/Ada/Hopper.
+Both include CPU and Vulkan.
 
 The server is API-first: the embedded web UI is intentionally omitted. Health, metrics,
 OpenAI-compatible chat/completions, streaming, tools and structured generation are the
@@ -58,13 +71,26 @@ cmake --preset oss-release
 cmake --build --preset oss-release
 ```
 
-The profile uses the existing unified accelerator configuration: dynamic backend loading,
-all CPU variants, CUDA FlashAttention/KVarN kernels and Vulkan. Outputs land in
-`build-oss-release\bin`.
+The `oss-release` profile builds the modern CUDA 13.3 fat library, all MSVC CPU variants,
+Vulkan and the server. Outputs land in `build-oss-release\bin`.
 
-If your CUDA toolkit lives elsewhere, override `CMAKE_CUDA_COMPILER` (or `CUDA_PATH`) in the preset.
-The CUDA architecture defaults to `89-real` for the RTX 4090; set `CMAKE_CUDA_ARCHITECTURES`
-for other GPUs.
+Legacy CUDA 12.4 (Pascal / GTX 1050 Ti through Hopper):
+
+```powershell
+cmake --preset oss-release-cu124
+cmake --build --preset oss-release-cu124
+```
+
+Extra CPU variants that MSVC cannot compile (Sapphire Rapids AMX, Zen4, Cooper Lake,
+Ivy Bridge, Piledriver) are built with Clang 19:
+
+```powershell
+cmake --preset oss-cpu-amx
+cmake --build --preset oss-cpu-amx
+# copy the extra ggml-cpu-*.dll files next to the release binaries
+```
+
+Adjust the CUDA toolkit paths or `CMAKE_CUDA_ARCHITECTURES` in the presets for your environment.
 
 ## Run
 

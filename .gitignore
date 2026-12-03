@@ -166,3 +166,4 @@ AGENTS.local.md
 /artifacts/
 /release-packages/*/
 /servers
+/.cert/

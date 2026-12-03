@@ -496,7 +496,7 @@ if (GGML_CPU_ALL_VARIANTS)
         ggml_add_cpu_backend_variant(x64)
         ggml_add_cpu_backend_variant(sse42              SSE42)
         ggml_add_cpu_backend_variant(sandybridge        SSE42 AVX)
-        if (NOT MSVC)
+        if (NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             # __FMA__ and __F16C__ are not defined in MSVC, however they are implied with AVX2/AVX512
             ggml_add_cpu_backend_variant(ivybridge      SSE42 AVX F16C)
             ggml_add_cpu_backend_variant(piledriver     SSE42 AVX F16C FMA)
@@ -506,7 +506,7 @@ if (GGML_CPU_ALL_VARIANTS)
         ggml_add_cpu_backend_variant(cannonlake         SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI)
         ggml_add_cpu_backend_variant(cascadelake        SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VNNI)
         ggml_add_cpu_backend_variant(icelake            SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI)
-        if (NOT MSVC)
+        if (NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             # MSVC 2022 doesn't support BF16 intrinsics without `/arch:AVX10.1` ?!
             # https://learn.microsoft.com/en-us/cpp/intrinsics/x64-amd64-intrinsics-list?view=msvc-170
             # https://learn.microsoft.com/en-us/cpp/build/reference/arch-x64?view=msvc-170
@@ -514,7 +514,7 @@ if (GGML_CPU_ALL_VARIANTS)
             ggml_add_cpu_backend_variant(zen4           SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16)
         endif()
         ggml_add_cpu_backend_variant(alderlake          SSE42 AVX F16C FMA AVX2 BMI2 AVX_VNNI)
-        if (NOT MSVC)
+        if (NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             # MSVC doesn't support AMX
             ggml_add_cpu_backend_variant(sapphirerapids SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16 AMX_TILE AMX_INT8)
         endif()
