@@ -33,6 +33,6 @@ fi
 cat <<EOF
 Usage:
 
-  llama-perplexity -m model.gguf -f $FILE --winogrande [--winogrande-tasks N] [other params]
+  beehive-perplexity -m model.gguf -f $FILE --winogrande [--winogrande-tasks N] [other params]
 
 EOF

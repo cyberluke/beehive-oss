@@ -29,6 +29,64 @@ struct ggml_compute_params {
     bool use_ref;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Hierarchical NUMA / intra-node work-stealing & graph-plan helpers (implemented in ggml-cpu.c).
+#define GGML_NODE_PLAN_NEED_POST_BARRIER  (1u << 0)
+#define GGML_NODE_PLAN_NUMA_POST_BARRIER  (1u << 1)
+#define GGML_NODE_PLAN_SRC1_CACHE_STORE   (1u << 2)
+#define GGML_NODE_PLAN_SRC1_CACHE_LOAD    (1u << 3)
+#define GGML_NODE_PLAN_NUMA_TP_OP         (1u << 4)
+#define GGML_NODE_PLAN_ITH0_ONLY          (1u << 5)
+#define GGML_NODE_PLAN_PREFILL_SRC1_CACHE (1u << 6)
+#define GGML_NODE_PLAN_PREFILL_SRC1_Q8_0  (1u << 7)
+#define GGML_NODE_PLAN_COL_SPLIT          (1u << 8)
+#define GGML_NODE_PLAN_COL_REDUCE         (1u << 9)
+#define GGML_NODE_PLAN_COL_LOCAL_PREFILL  (1u << 10)
+#define GGML_NODE_PLAN_COL_DEFER_REDUCE   (1u << 11)
+#define GGML_NODE_PLAN_HDMD_TO_SRC1_CACHE (1u << 12)
+
+bool     ggml_threadpool_numa_info(struct ggml_threadpool * tp, int ith, int * out_node_slot, int * out_n_nodes);
+bool     ggml_threadpool_numa_local_rank(struct ggml_threadpool * tp, int ith, int * out_slot, int * out_local_ith, int * out_local_nth);
+void     ggml_threadpool_numa_steal_init(struct ggml_threadpool * tp, int ith, int gen, int total_subchunks);
+int      ggml_threadpool_numa_steal_next(struct ggml_threadpool * tp, int ith, int gen, int * out_owner_ith);
+int      ggml_threadpool_next_mm_seq(struct ggml_threadpool * tp, int ith);
+uint16_t ggml_threadpool_cur_node_plan(struct ggml_threadpool * tp, int ith);
+void *   ggml_threadpool_get_src1_q_cache(struct ggml_threadpool * tp, size_t min_bytes);
+void *   ggml_threadpool_get_src1_q_cache_worker(struct ggml_threadpool * tp, int ith, size_t min_bytes);
+bool     ggml_threadpool_numa_act_repl_enabled(struct ggml_threadpool * tp);
+bool     ggml_threadpool_numa_col_split_enabled(struct ggml_threadpool * tp);
+void *   ggml_threadpool_get_wdata_numa(struct ggml_threadpool * tp, int ith, size_t min_bytes);
+void     ggml_barrier_numa_local(struct ggml_threadpool * tp, int ith);
+
+// Megatron Column-Split (Exp F3) helpers (implemented in ggml-cpu.c).
+void *   ggml_threadpool_get_col_shard(struct ggml_threadpool * tp, const struct ggml_tensor * src0, int node_slot, int64_t nb_cols, size_t row_bytes, bool worker_grouped);
+float *  ggml_threadpool_get_col_partial(struct ggml_threadpool * tp, int node_slot, size_t min_bytes);
+float *  ggml_threadpool_get_col_embd_tmp(struct ggml_threadpool * tp, int node_slot, size_t min_bytes);
+void     ggml_threadpool_col_reduce_to_dst(struct ggml_threadpool * tp, int ith, int nth, float * dst, int64_t ne01);
+bool     ggml_threadpool_col_split_worker_grouped(struct ggml_threadpool * tp, const struct ggml_tensor * src0);
+int      ggml_threadpool_node_worker_ith(const struct ggml_threadpool * tp, int node_slot, int local_idx);
+int      ggml_threadpool_intra_steal_subs(void);
+
+// Asymmetric CMT Sibling Helper Threads (Exp F4, outside ggml_barrier()).
+enum ggml_cmt_helper_mode {
+    GGML_CMT_HELPER_OFF      = 0,
+    GGML_CMT_HELPER_PREFETCH = 1,
+    GGML_CMT_HELPER_UNPACK   = 2,
+    GGML_CMT_HELPER_QUANT    = 3,
+};
+int      ggml_threadpool_cmt_helper_mode(struct ggml_threadpool * tp);
+bool     ggml_threadpool_has_cmt_helper(struct ggml_threadpool * tp, int ith);
+void     ggml_threadpool_cmt_prefetch(struct ggml_threadpool * tp, int ith, const void * base, size_t stride, int64_t count, int64_t line_step);
+void     ggml_threadpool_cmt_quant_q8(struct ggml_threadpool * tp, int ith, const float * src, void * dst, int64_t n, enum ggml_type qtype);
+void     ggml_threadpool_cmt_wait_quant(struct ggml_threadpool * tp, int ith);
+
+#ifdef __cplusplus
+}
+#endif
+
 
 #if defined(_MSC_VER)
 
@@ -487,7 +545,7 @@ inline static int16x8_t vec_padd_s16(int16x8_t a, int16x8_t b) {
 
 inline static int32x4_t vec_paddl_s16(int16x8_t a) {
     const int16x8_t v_ones = vec_splats((int16_t)1);
-    return vec_mule(a, v_ones) + vec_mulo(a, v_ones);
+    return vec_meadd(a, v_ones, vec_mulo(a, v_ones));
 }
 
 /**
@@ -507,9 +565,14 @@ inline static int16x8_t ggml_vec_dot_s16(int16x8_t acc, int8x16_t a, int8x16_t b
     return vec_meadd(a, b, vec_moadd(a, b, acc));
 }
 
+// a * b, each pair of 16-bit products summed into one 32-bit lane
+inline static int32x4_t ggml_vec_madd_s16(int16x8_t a, int16x8_t b) {
+    return vec_meadd(a, b, vec_mulo(a, b));
+}
+
 inline static int32x4_t ggml_vec_dot_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
-    const int16x8_t p = vec_mule(a, b) + vec_mulo(a, b);
-    return acc + (vec_unpackh(p) + vec_unpackl(p));
+    const int16x8_t p = vec_meadd(a, b, vec_mulo(a, b));
+    return acc + ggml_vec_madd_s16(p, vec_splats((int16_t)1));
 }
 
 #endif
@@ -534,6 +597,9 @@ void ggml_barrier(struct ggml_threadpool * tp);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+
+// the internal ops of the CPU backend (see ggml_custom_4d)
+bool ggml_cpu_internal_op_supported(const char * id);
 
 #ifdef __cplusplus
 }

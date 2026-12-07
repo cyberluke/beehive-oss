@@ -1,6 +1,7 @@
 #include "llama-kv-cache-kvarn.h"
 
 #include "ggml-backend.h"
+#include "ggml-topology.h"
 #include "llama-context.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
@@ -218,7 +219,7 @@ bool llama_kvarn_backend_native_attention_uses_original_v(ggml_backend_dev_t dev
 }
 
 uint32_t llama_kvarn_backend_native_rotated_max_query_tokens(ggml_backend_dev_t dev) {
-    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    if (dev == nullptr) {
         return 0;
     }
 
@@ -1055,14 +1056,6 @@ ggml_tensor * llama_kv_cache_kvarn_context::build_input_tail_body_idxs(ggml_cont
     return base()->build_input_tail_body_idxs(ctx);
 }
 
-ggml_tensor * llama_kv_cache_kvarn_context::build_input_k_rot(ggml_context * ctx) const {
-    return base()->build_input_k_rot(ctx);
-}
-
-ggml_tensor * llama_kv_cache_kvarn_context::build_input_v_rot(ggml_context * ctx) const {
-    return base()->build_input_v_rot(ctx);
-}
-
 ggml_tensor * llama_kv_cache_kvarn_context::build_input_kvarn_mat_idxs(ggml_context * ctx) const {
     // SWA and compact reads use one index per output cache cell. Shared
     // multi-stream reads need one high-watermark index per target stream so
@@ -1271,6 +1264,29 @@ void llama_kv_cache_kvarn_context::set_input_k_shift(ggml_tensor * dst) const {
     base()->set_input_k_shift(dst);
 }
 
+std::vector<ggml_tensor *> llama_kv_cache_kvarn_context::get_k_rot() const {
+    auto result = base()->get_k_rot();
+    std::fill(result.begin(), result.end(), nullptr);
+    return result;
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_kvarn_context::get_v_rot() const {
+    auto result = base()->get_v_rot();
+    std::fill(result.begin(), result.end(), nullptr);
+    return result;
+}
+
+void llama_kv_cache_kvarn_context::set_input_attn_mask(
+        const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    GGML_ASSERT(!attn_mask.rows);
+    if (uses_compact_read_indices()) {
+        cache->get_metadata_cache()->set_input_attn_mask_mapped(
+                attn_mask, ubatch, causal_attn, compact_read_plan());
+    } else {
+        base()->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    }
+}
+
 void llama_kv_cache_kvarn_context::set_input_kq_mask(
         ggml_tensor * dst,
         const llama_ubatch * ubatch,
@@ -1307,20 +1323,13 @@ void llama_kv_cache_kvarn_context::set_input_pos_bucket(ggml_tensor * dst, const
     base()->set_input_pos_bucket(dst, ubatch);
 }
 
-void llama_kv_cache_kvarn_context::set_input_k_rot(ggml_tensor * dst) const {
-    base()->set_input_k_rot(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_v_rot(ggml_tensor * dst) const {
-    base()->set_input_v_rot(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_k_rot_backend(ggml_tensor * dst) const {
-    base()->set_input_k_rot_backend(dst);
-}
-
-void llama_kv_cache_kvarn_context::set_input_v_rot_backend(ggml_tensor * dst) const {
-    base()->set_input_v_rot_backend(dst);
+void llama_kv_cache_kvarn_context::set_input_relative_pos(
+        ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    if (uses_compact_read_indices()) {
+        cache->get_metadata_cache()->set_input_relative_pos_mapped(dst, ubatch, extent, compact_read_plan());
+    } else {
+        base()->set_input_relative_pos(dst, ubatch, extent);
+    }
 }
 
 void llama_kv_cache_kvarn_context::set_input_kvarn_rot(ggml_tensor * dst) const {
@@ -1643,6 +1652,27 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         LLAMA_LOG_INFO("%s: %10s KVarN buffer size = %8.2f MiB\n",
                 __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    const char * kvarn_stripe_env = std::getenv("BEEHIVE_KVARN_NUMA_STRIPE");
+    const bool kvarn_numa_stripe = !(kvarn_stripe_env && kvarn_stripe_env[0] == '0');
+    const int64_t kv_stripe_rows = kvarn_numa_stripe ? ggml_topology_kv_stripe_rows() : 0;
+    if (!offload && !swa && n_stream == 1 && kv_stripe_rows > 0) {
+        const int64_t stripe_groups = std::max<int64_t>(1, kv_stripe_rows / KVAR_N_GROUP);
+        for (const auto & layer : layers) {
+            if (layer.k_records && layer.k_records->data && layer.k_records->buffer &&
+                    ggml_backend_buffer_is_host(layer.k_records->buffer) &&
+                    layer.k_records->ne[2] >= stripe_groups * 2) {
+                ggml_topology_bind_kv_numa_stripes(
+                        layer.k_records->data, layer.k_records->ne[2], layer.k_records->nb[2], stripe_groups);
+            }
+            if (layer.v_records && layer.v_records->data && layer.v_records->buffer &&
+                    ggml_backend_buffer_is_host(layer.v_records->buffer) &&
+                    layer.v_records->ne[2] >= stripe_groups * 2) {
+                ggml_topology_bind_kv_numa_stripes(
+                        layer.v_records->data, layer.v_records->ne[2], layer.v_records->nb[2], stripe_groups);
+            }
+        }
     }
 
     const auto tensor_buft = [](const ggml_tensor * tensor) -> ggml_backend_buffer_type_t {

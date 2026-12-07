@@ -1,4 +1,5 @@
 #include "binary-ops.h"
+#include "ggml-cpu-impl.h"
 
 #if defined(GGML_USE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
@@ -22,13 +23,58 @@ static inline float op_div(float a, float b) {
     return a / b;
 }
 
+#include <type_traits>
+
 template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
 static inline void vec_binary_op_contiguous(const int64_t n, dst_t * z, const src0_t * x, const src1_t * y) {
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto src1_to_f32 = type_conversion_table<src1_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    int64_t i = 0;
+#if defined(__SSE2__) || defined(_M_AMD64) || defined(_M_X64)
+    if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+        if constexpr (op == op_add) {
+            for (; i + 7 < n; i += 8) {
+                const __m128 a0 = _mm_loadu_ps(x + i + 0);
+                const __m128 b0 = _mm_loadu_ps(y + i + 0);
+                const __m128 a1 = _mm_loadu_ps(x + i + 4);
+                const __m128 b1 = _mm_loadu_ps(y + i + 4);
+                _mm_storeu_ps(z + i + 0, _mm_add_ps(a0, b0));
+                _mm_storeu_ps(z + i + 4, _mm_add_ps(a1, b1));
+            }
+            for (; i + 3 < n; i += 4) {
+                _mm_storeu_ps(z + i, _mm_add_ps(_mm_loadu_ps(x + i), _mm_loadu_ps(y + i)));
+            }
+        } else if constexpr (op == op_sub) {
+            for (; i + 7 < n; i += 8) {
+                const __m128 a0 = _mm_loadu_ps(x + i + 0);
+                const __m128 b0 = _mm_loadu_ps(y + i + 0);
+                const __m128 a1 = _mm_loadu_ps(x + i + 4);
+                const __m128 b1 = _mm_loadu_ps(y + i + 4);
+                _mm_storeu_ps(z + i + 0, _mm_sub_ps(a0, b0));
+                _mm_storeu_ps(z + i + 4, _mm_sub_ps(a1, b1));
+            }
+            for (; i + 3 < n; i += 4) {
+                _mm_storeu_ps(z + i, _mm_sub_ps(_mm_loadu_ps(x + i), _mm_loadu_ps(y + i)));
+            }
+        } else if constexpr (op == op_mul) {
+            for (; i + 7 < n; i += 8) {
+                const __m128 a0 = _mm_loadu_ps(x + i + 0);
+                const __m128 b0 = _mm_loadu_ps(y + i + 0);
+                const __m128 a1 = _mm_loadu_ps(x + i + 4);
+                const __m128 b1 = _mm_loadu_ps(y + i + 4);
+                _mm_storeu_ps(z + i + 0, _mm_mul_ps(a0, b0));
+                _mm_storeu_ps(z + i + 4, _mm_mul_ps(a1, b1));
+            }
+            for (; i + 3 < n; i += 4) {
+                _mm_storeu_ps(z + i, _mm_mul_ps(_mm_loadu_ps(x + i), _mm_loadu_ps(y + i)));
+            }
+        }
+    }
+#endif
+
+    for (; i < n; i++) {
         z[i] = f32_to_dst(op(src0_to_f32(x[i]), src1_to_f32(y[i])));
     }
 }
@@ -58,8 +104,38 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     GGML_ASSERT( nb0 == sizeof(dst_t));
     GGML_ASSERT(nb00 == sizeof(src0_t));
 
-    const auto [ir0, ir1] = get_thread_range(params, src0);
     const bool is_src1_contiguous_rows = ggml_is_contiguous_rows(src1);
+
+    if (ne03 == 1 && ne02 == 1 && ne01 == 1 && is_src1_contiguous_rows &&
+        ne00 == ne10 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+        !params->use_ref && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const uint16_t nplan = ggml_threadpool_cur_node_plan(params->threadpool, params->ith);
+        if (nplan & GGML_NODE_PLAN_ITH0_ONLY) {
+            if (params->ith == 0) {
+                vec_binary_op_contiguous<op>(
+                    ne00,
+                    (dst_t *) dst->data,
+                    (const src0_t *) src0->data,
+                    (const src1_t *) src1->data);
+            }
+            return;
+        }
+        if (params->nth > 1 && ne00 >= params->nth * 16 && (nplan & GGML_NODE_PLAN_NUMA_TP_OP)) {
+            const int64_t dc  = (ne00 + params->nth - 1) / params->nth;
+            const int64_t ic0 = dc * params->ith;
+            const int64_t ic1 = std::min(ic0 + dc, ne00);
+            if (ic0 < ic1) {
+                vec_binary_op_contiguous<op>(
+                    ic1 - ic0,
+                    (dst_t *) dst->data + ic0,
+                    (const src0_t *) src0->data + ic0,
+                    (const src1_t *) src1->data + ic0);
+            }
+            return;
+        }
+    }
+
+    const auto [ir0, ir1] = get_thread_range(params, src0);
 
 #ifdef GGML_USE_ACCELERATE
     vDSP_fn_t vDSP_op = nullptr;

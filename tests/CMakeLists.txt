@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 llama_add_compile_flags()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -16,10 +18,22 @@ if (Python3_Interpreter_FOUND)
     set_property(TEST test-release-workflow-static PROPERTY LABELS main)
 
     add_test(
-        NAME test-release-cache-parent
+        NAME test-release-ui-output
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-release-cache-parent.py)
-    set_property(TEST test-release-cache-parent PROPERTY LABELS main)
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-release-ui-output.py)
+    set_property(TEST test-release-ui-output PROPERTY LABELS main)
+
+    add_test(
+        NAME test-ui-assets
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-ui-assets.py)
+    set_property(TEST test-ui-assets PROPERTY LABELS main)
+
+    add_test(
+        NAME test-cache-build-deadline
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-cache-build-deadline.py)
+    set_property(TEST test-cache-build-deadline PROPERTY LABELS main)
 
     add_test(
         NAME test-verify-windows-package
@@ -451,6 +465,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     llama_test(
         test-llama-archs
+        NAME test-hybrid-iswa-kvarn
+        LABEL main
+        ARGS --test-hybrid-iswa-kvarn -s 12345
+    )
+    llama_test(
+        test-llama-archs
         NAME test-qsa-exact-tail
         LABEL main
         ARGS --test-qsa-exact-tail -s 12345
@@ -526,7 +546,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
     set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 llama_test(
@@ -625,6 +653,8 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+
 llama_build_and_test(test-kv-history.cpp)
 target_include_directories(test-kv-history PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
@@ -662,9 +692,18 @@ llama_build_and_test(test-kvarn-geometry-policy.cpp)
 llama_build_and_test(test-vulkan-kvarn-policy.cpp)
 llama_build_and_test(test-cuda-fattn-route-policy.cpp ARGS ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-cuda-fattn-vec-policy.cpp ARGS ${PROJECT_SOURCE_DIR})
+if (TARGET ggml-cuda AND NOT BUILD_SHARED_LIBS)
+    target_link_libraries(test-cuda-fattn-vec-policy PRIVATE ggml-cuda)
+    target_compile_definitions(test-cuda-fattn-vec-policy PRIVATE TEST_CUDA_COMPILED_PAIRS)
+    if (GGML_CUDA_FA_ALL_QUANTS)
+        target_compile_definitions(test-cuda-fattn-vec-policy PRIVATE TEST_CUDA_ALL_PAIRS)
+    endif()
+endif()
 llama_build_and_test(test-cuda-zero-dim-gemm.cpp ARGS ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/ggml-cuda.cu)
 llama_build_and_test(test-cpu-out-prod.cpp)
 llama_build_and_test(test-cpu-fattn-support.cpp)
+llama_build_and_test(test-hadamard-gdn.cpp)
+llama_build_and_test(test-suffix-decoding.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
 
 # The tests subdirectory is configured before tools/server, so server-context
 # is not a CMake target yet at this point.  Match test-chat above and gate on
@@ -674,6 +713,10 @@ if (LLAMA_BUILD_SERVER)
     llama_build_and_test(test-server-loop-guard.cpp)
     target_include_directories(test-server-loop-guard PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-loop-guard PRIVATE server-context)
+
+    llama_build_and_test(test-server-loop-guard-response.cpp)
+    target_include_directories(test-server-loop-guard-response PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    target_link_libraries(test-server-loop-guard-response PRIVATE server-context)
 
     llama_build_and_test(test-server-prompt-checkpoint.cpp)
     target_include_directories(test-server-prompt-checkpoint PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
@@ -710,10 +753,23 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 # Bee backend coverage uses the canonical cache-type registry from common/arg.cpp.
-llama_build(test-backend-ops.cpp LINK llama-common)
+llama_build(test-backend-ops.cpp LINK llama-common Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
+if (GGML_CUDA)
+    llama_build_and_test(test-dflash-compact-greedy.cpp LINK ggml)
+    set_tests_properties(test-dflash-compact-greedy PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-backend-sched.cpp LINK ggml)
+
+if (BUILD_SHARED_LIBS)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+else()
+    llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
@@ -762,6 +818,44 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-wukong-q8-kernels.cpp  LABEL "main behavior backend"  LINK ggml)
+    target_include_directories(test-wukong-q8-kernels PRIVATE
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu/arch/x86)
+    if (GGML_WUKONG_ASM)
+        target_compile_definitions(test-wukong-q8-kernels PRIVATE GGML_WUKONG_ASM=1)
+    endif()
+    if (GGML_WUKONG_BDVER2_ASM)
+        target_compile_definitions(test-wukong-q8-kernels PRIVATE GGML_WUKONG_BDVER2_ASM=1)
+    endif()
+
+    llama_build_and_test(test-wukong-rsr.cpp  LABEL "main behavior backend"  LINK ggml)
+    target_include_directories(test-wukong-rsr PRIVATE
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu/arch/x86)
+
+    llama_build_and_test(test-topology-policy.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-wukong-louver.cpp  LABEL "main behavior backend"  LINK ggml llama-common)
+    target_include_directories(test-wukong-louver PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu)
+    llama_build_and_test(test-wukong-vlut.cpp  LABEL "main behavior backend"  LINK ggml)
+    target_include_directories(test-wukong-vlut PRIVATE
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu/arch/x86)
+    llama_build_and_test(test-gdn-compress.cpp  LABEL "main behavior backend"  LINK llama ggml)
+    target_include_directories(test-gdn-compress PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu)
+    llama_build_and_test(test-gdn-orion.cpp  LABEL "main behavior backend"  LINK ggml)
+    target_include_directories(test-gdn-orion PRIVATE
+        ${CMAKE_SOURCE_DIR}/ggml/src
+        ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
@@ -772,7 +866,7 @@ endif()
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
-llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
+llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -851,7 +945,7 @@ add_test(NAME test-sinq-activation COMMAND test-sinq-activation)
 
 # Offline HF/native parity uses a tiny locally initialized Qwen3.5, never a downloaded model.
 if (GGML_CPU)
-    llama_build(test-sinq-activation-parity.cpp LINK llama ggml ggml-cpu)
+    llama_build(test-sinq-activation-parity.cpp LINK llama ggml)
     if (Python3_Interpreter_FOUND)
         add_test(NAME test-sinq-activation-parity COMMAND ${Python3_EXECUTABLE}
             ${PROJECT_SOURCE_DIR}/tests/test-sinq-activation-parity.py
@@ -911,6 +1005,23 @@ add_test(NAME test-qk-sinq-cpu COMMAND test-qk-sinq-backend CPU)
 if (GGML_CUDA)
     add_test(NAME test-qk-sinq-cuda COMMAND test-qk-sinq-backend CUDA0)
     # CUDA0 is logical: inherit the caller's physical-device visibility mask.
+endif()
+
+function(add_qk_sinq_gpu_tests backend registry)
+    add_test(NAME test-qk-sinq-${backend} COMMAND test-qk-sinq-backend ${registry})
+    add_test(NAME test-qk-sinq-model-${backend} COMMAND test-qk-sinq-model --offload
+        ${CMAKE_CURRENT_BINARY_DIR}/qk-sinq-model-${backend}-fixtures ${registry})
+    set_tests_properties(test-qk-sinq-${backend} test-qk-sinq-model-${backend}
+        PROPERTIES SKIP_RETURN_CODE 77 LABELS ${backend})
+endfunction()
+if (GGML_HIP)
+    add_qk_sinq_gpu_tests(hip ROCm)
+endif()
+if (GGML_VULKAN)
+    add_qk_sinq_gpu_tests(vulkan Vulkan)
+endif()
+if (GGML_METAL)
+    add_qk_sinq_gpu_tests(metal MTL)
 endif()
 
 if (Python3_Interpreter_FOUND)

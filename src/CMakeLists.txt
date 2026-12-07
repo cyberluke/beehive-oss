@@ -17,6 +17,7 @@ set(LLAMA_CORE_SOURCES
     llama-context.cpp
     llama-cparams.cpp
     llama-grammar.cpp
+    llama-gdn-basis.cpp
     llama-graph.cpp
     llama-hparams.cpp
     llama-hybrid-cpu.cpp
@@ -49,6 +50,10 @@ set(LLAMA_CORE_SOURCES
     unicode-data.cpp
     unicode.cpp
 )
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    list(APPEND LLAMA_CORE_SOURCES llama-kv-cache-louver.cpp)
+endif()
 
 # Object linkage keeps the offline optimizer inside installed libllama archives,
 # rather than introducing an uninstalled private static-library dependency.
@@ -86,10 +91,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ../vendor/hash ../vendor/nlohmann)
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    target_include_directories(llama PRIVATE ../ggml/src/ggml-cpu)
+endif()
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml PRIVATE llama-sinq-optimizer)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE llama-sinq-optimizer Threads::Threads)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

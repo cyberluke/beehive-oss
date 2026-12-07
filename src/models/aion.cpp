@@ -62,10 +62,10 @@ void llama_model_aion::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_aion::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_aion::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_aion::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -107,8 +107,9 @@ llama_model_aion::graph::graph(const llama_model & model, const llm_graph_params
             // Full-attention layers apply YaRN; sliding-window layers use plain RoPE.
             const bool is_swa = hparams.is_swa(il);
 
-            const float freq_base_l   = model.get_rope_freq_base(cparams, il);
-            const float freq_scale_l  = model.get_rope_freq_scale(cparams, il);
+            const auto rope_p = model.get_rope_params(cparams, il);
+            const float freq_base_l   = rope_p.freq_base;
+            const float freq_scale_l  = rope_p.freq_scale;
             const float ext_factor_l  = is_swa ? 0.0f : ext_factor;
             const float attn_factor_l = is_swa ? 1.0f : attn_factor;
             const float beta_fast_l   = is_swa ? 32.0f : beta_fast;
@@ -131,7 +132,7 @@ llama_model_aion::graph::graph(const llama_model & model, const llm_graph_params
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
@@ -148,9 +149,9 @@ llama_model_aion::graph::graph(const llama_model & model, const llm_graph_params
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
+                model.layers[il].ffn_up,   NULL,
+                model.layers[il].ffn_gate, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -173,7 +174,7 @@ llama_model_aion::graph::graph(const llama_model & model, const llm_graph_params
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

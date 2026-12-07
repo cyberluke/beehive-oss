@@ -23,7 +23,11 @@ def main() -> None:
         raise AssertionError("argument parsing must preserve the automatic KV-tail type sentinel")
     registry = arg.split("const std::vector<ggml_type> kv_cache_types = {", 1)[1].split("};", 1)[0]
     registered = set(re.findall(r"GGML_TYPE_[A-Z0-9_]+", registry))
-    non_quantized = {"GGML_TYPE_F32", "GGML_TYPE_F16", "GGML_TYPE_BF16"}
+    # FP8 is scalar floating-point storage, not a block-quantized cache type.
+    traits = (ROOT / "ggml/src/ggml.c").read_text(encoding="utf-8")
+    fp8_traits = traits.split("[GGML_TYPE_F8_E4M3] = {", 1)[1].split("},", 1)[0]
+    assert re.search(r"\.is_quantized\s*=\s*false", fp8_traits)
+    non_quantized = {"GGML_TYPE_F32", "GGML_TYPE_F16", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3"}
     quantized = registered - non_quantized
 
     cuda_out_prod = (ROOT / "ggml/src/ggml-cuda/out-prod.cu").read_text(encoding="utf-8")
@@ -319,10 +323,10 @@ def main() -> None:
         raise AssertionError("server exposes asynchronous target KV updates")
 
     context_source = (ROOT / "src/llama-context.cpp").read_text(encoding="utf-8")
-    context_decode = context_source.split("llama_context::decode(const llama_batch_ext & batch_inp)", 1)[1].split(
+    context_decode = context_source.split("llama_context::decode(const llama_batch_ext & batch_inp,", 1)[1].split(
         "llama_context::build_graph", 1
     )[0]
-    if "cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP" not in context_decode or "synchronize();" not in context_decode:
+    if "if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {\n            synchronize();" not in context_decode:
         raise AssertionError("MTP decode exposes asynchronous draft KV updates")
 
     constructor = cache_source.split("llama_kv_cache::llama_kv_cache(", 1)[1].split(

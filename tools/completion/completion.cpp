@@ -642,6 +642,11 @@ int llama_completion(int argc, char ** argv) {
             if (!embd.empty()) {
                 const bool is_last_batch = (n_consumed >= (int) embd_inp.size());
                 const bool save_now = session_do_save && is_last_batch;
+                if (embd.size() == 1 && is_last_batch) {
+                    common_sampler_prepare_sparse_mask(smpl, ctx);
+                } else {
+                    llama_set_sparse_vocab_mask(ctx, nullptr, 0, 0);
+                }
                 session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
                 if (!common_prompt_batch_decode(ctx, session_tokens, embd.size(), n_past, params.n_batch, path_session, save_now)) {
                     return 1;

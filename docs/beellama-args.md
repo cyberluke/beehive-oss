@@ -1,7 +1,7 @@
-# BeeLlama v0.5.0 argument reference
+# BeeLlama v0.5.2 argument reference
 
 This page covers Bee-owned arguments and the upstream arguments whose behavior
-BeeLlama extends. Run `llama-server --help` or `llama-cli --help` for the full
+BeeLlama extends. Run `beehive-server --help` or `beehive-cli --help` for the full
 upstream surface. See [BeeLlama features](beellama-features.md) for use cases,
 limits, and measurement guidance.
 
@@ -161,7 +161,7 @@ stores exactly `W + R` persistent rows. In both cases current K/V is consumed
 directly by the same attention softmax before an explicitly ordered history
 commit.
 
-`llama-bench --kv-memory` reports cache-owned bytes directly. The
+`beehive-bench --kv-memory` reports cache-owned bytes directly. The
 `kv_k_payload_bytes`, `kv_v_payload_bytes`, `kv_exact_history_bytes`,
 `kv_rollback_reserve_bytes`, `kv_staging_bytes`, `kv_padding_bytes`, and
 `kv_resident_bytes` fields describe persistent ownership.
@@ -302,11 +302,10 @@ N-gram-only modes do not create a draft context.
 capabilities. Matching upstream, each entry's `status` exposes the child argv
 (`status.args`) and, for preset-backed models, the resolved INI preset
 (`status.preset`) with sensitive options stripped; these may contain local
-paths for custom-path preset models. It ignores former reload query parameters.
-Refresh model sources
-with `POST /models/reload`; when `--api-key` is configured this mutation
-requires the same `Authorization: Bearer ...` or `X-Api-Key` authentication as
-other non-public routes. `--hf-token` is a sensitive option: router children
+paths for custom-path preset models. Use `GET /models?reload=1` to refresh model
+sources and return the updated list. When `--api-key` is configured, model
+listing and reload requests require `Authorization: Bearer ...` or `X-Api-Key`.
+`--hf-token` is a sensitive option: router children
 receive it through `HF_TOKEN`, never through argv or serialized presets.
 
 See [INI presets](preset.md) for syntax, inheritance, remote presets, and a Bee
@@ -335,7 +334,7 @@ runtime settings, so keep tokenizer/model settings matched as well.
 
 | Argument | Env var | Default | Behavior |
 |---|---|---|---|
-| `-DGGML_CUDA_FA_ALL_QUANTS=ON` | — | Off | Expands the CUDA vector matrix from 50 to all 169 standard cache pairs and, when `GGML_CUDA_KVARN=ON`, KVarN fast-decode instances from 15 balanced pairs to all 36 ordered bit pairs. Valid KVarN pairs outside the fast matrix use descriptor-native MMA. |
+| `-DGGML_CUDA_FA_ALL_QUANTS=ON` | — | Off | Expands the CUDA vector matrix from 51 to all 196 standard cache pairs and, when `GGML_CUDA_KVARN=ON`, KVarN fast-decode instances from 15 balanced pairs to all 36 ordered bit pairs. Valid KVarN pairs outside the fast matrix use descriptor-native MMA. |
 | `-DGGML_CUDA_KVARN=ON/OFF` | — | On | Compiles or omits the shared CUDA/HIP KVarN kernels and CUDA native-attention template instances. When enabled, `GGML_CUDA_FA_ALL_QUANTS` selects 15 default or all 36 CUDA fast-decode pairs. CUDA devices without the specialized Turing MMA contract use the portable direct-record route when their warp, thread-block, shared-memory, head-dimension, and tail-type capabilities pass. |
 
 Release packages are built with CUDA 12.4 and 13.3. CUDA 12.4 can emit the
@@ -346,6 +345,26 @@ select the intended target explicitly with `CMAKE_CUDA_ARCHITECTURES` when the
 build host cannot detect it. Pre-Turing support remains runtime-unqualified
 until matching real devices pass the KVarN parity, memory, and model-smoke
 tests.
+
+## CPU Q8_0 specialization knobs
+
+| Env var | Default | Behavior |
+|---|---|---|
+| `GGML_WUKONG_CPU` | `auto` (4x4) | CTO decision 2026-11-27: on AVX2, unset/`auto` selects the 4x4 Q8_0 CPU_REPACK kernel by default; `repack4x4` forces 4x4 (including on VNNI); `repack4x8`/`1`/`on` select the experimental 4x8 kernel. `off`/`native` keeps the native GGUF layout. Non-AVX2 CPUs, AVX-VNNI auto, unsupported row counts and non-Q8_0 tensors fall back to native. The existing `--no-repack` / `-nr` switch still disables all CPU_REPACK buffers. |
+| `GGML_WUKONG_ASM` | `OFF` | experimental build option; requires pinned NASM 2.16.03. `nasm4x4`/`nasm4x8` in `GGML_WUKONG_CPU` select the NASM GEMV path only in such a build; default package does not contain it. |
+| `GGML_WUKONG_CPU_STATS` | unset | `1` enables bounded gemv/gemm call/row/block/ns counters, logged at debug level every 65k calls. Off by default because clock reads perturb the measurement. |
+| Q4_K dispatch | automatic | At model load, the Q4_K path measures the representative matrix once and chooses native Q4_K or Q4_Kx8 CPU_REPACK; Q4_Kx8 is used only when measured at least 10% faster. No opt-in switch. |
+
+The specialization uses only `GGML_TYPE_Q8_0` tensors already admitted to the
+CPU_REPACK buffer. Q4_K chooses native or Q4_Kx8 automatically at model
+load from a bounded measured comparison; Q5_K/Q6_K remain native on x86. Rows
+must be a multiple of four. Non-AVX2 CPUs (including the older Opteron target) keep the
+native kernel. When a model has eligible Q8_0 layer weights, repack mode under
+`load_mode=auto` switches to `none` to avoid double-resident mmap + repack;
+an explicit `-lm mmap` still overrides and may double RSS. CPU_REPACK is a host
+buffer, so Beehive deduplication remains active. On an AVX-VNNI build `auto`
+keeps native (VNNI remains experimental); use `repack4x4` or `repack4x8` to
+force the VNNI kernel for experiments. See `docs/cpu-specialization-llm-asm.md`.
 
 ## CUDA/HIP dequant matvec knobs
 

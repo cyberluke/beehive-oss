@@ -5,7 +5,7 @@ include(CheckIncludeFileCXX)
 ### llama.cpp version
 set(LLAMA_VERSION_MAJOR 0)
 set(LLAMA_VERSION_MINOR 5)
-set(LLAMA_VERSION_PATCH 0)
+set(LLAMA_VERSION_PATCH 2)
 set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
 
 # whether this is a development/nightly build
@@ -34,8 +34,8 @@ if(NOT BEEHIVE_EDITION STREQUAL "oss")
 endif()
 message(STATUS "Beehive edition: ${BEEHIVE_EDITION}")
 
-set(BEEHIVE_PRODUCT_VERSION   "0.1.0-oss" CACHE STRING "Beehive product version")
-set(BEEHIVE_UPSTREAM_VERSION  "0.5.0" CACHE STRING "Upstream BeeLlama.cpp engine version")
+set(BEEHIVE_PRODUCT_VERSION   "0.2.0-oss" CACHE STRING "Beehive product version")
+set(BEEHIVE_UPSTREAM_VERSION  "0.5.2" CACHE STRING "Upstream BeeLlama.cpp engine version")
 set(BEEHIVE_UPSTREAM_REVISION "ac9c54dfeab0a240fb7608478bf2bb9468882c5f" CACHE STRING "Upstream BeeLlama.cpp revision")
 message(STATUS "Beehive product version: ${BEEHIVE_PRODUCT_VERSION}")
 
@@ -190,6 +190,7 @@ option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/common.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/win-app.cmake)
 
 if (NOT DEFINED LLAMA_BUILD_NUMBER)
     set(LLAMA_BUILD_NUMBER        ${BUILD_NUMBER})
@@ -314,6 +315,8 @@ option(LLAMA_BUILD_MTMD "llama: build tools/mtmd library standalone" OFF)
 if (LLAMA_BUILD_MTMD AND NOT (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS))
     add_subdirectory(tools/mtmd)
 endif()
+
+llama_apply_app_manifests()
 
 # ---- Beehive binary branding -------------------------------------------------
 # Rename every executable and private implementation library whose output name

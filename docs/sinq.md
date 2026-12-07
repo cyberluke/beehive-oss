@@ -63,13 +63,19 @@ ordinary preset allocation and conditions eligible projections using their actua
 codec. Optimizer `quantization.recipe` entries require exact tensor codec names,
 not preset names. Retained F32/F16/BF16 tensors remain unconditioned.
 
-CPU and qualified CUDA inference use existing matrix kernels. CUDA tensor
-parallel inference supports `--split-mode tensor --device CUDA0,CUDA1
---tensor-split 1,1`, including owned Qwen3.5 MTP draft contexts. Input-channel
-scales follow the base matrix's exact partition; output-channel projections
-replicate their input scales. Unequal split ratios use the same codec and head
-alignment as ordinary weights, including ranks with no assigned channels. Row
-split remains unsupported; use tensor, layer or none instead.
+SINQ inference uses native quantized matrix kernels on CPU, CUDA, HIP/ROCm,
+Vulkan and macOS Metal. It supports single-device inference and layer offload,
+including mixed CPU and GPU placement. A companion follows the compute placement
+of its base matrix. Tensor placement overrides must agree for both tensors.
+
+In tensor mode, input-channel scales follow the base matrix's exact partition,
+and output-channel projections replicate their input scales. Unequal split
+ratios use the same codec and head alignment as ordinary weights, including
+ranks with no assigned channels. The participating devices must support the
+model's ordinary tensor-parallel graph. An example on CUDA is
+`--split-mode tensor --device CUDA0,CUDA1 --tensor-split 1,1`, which also works
+with owned Qwen3.5 MTP draft contexts. SINQ split modes are `none`, `layer` and
+`tensor`.
 
 Tensor mode retains the backend's ordinary numerical policies, not bit-exact
 single-device results. The CUDA internal AllReduce defaults to BF16 wire
@@ -78,9 +84,7 @@ rounding for F32 tensors. For tight numerical comparisons, set
 backend control, not a SINQ requirement; the serving configuration needs no new
 SINQ option.
 
-Do not infer support for other backends or placements from the standard weight
-IDs. Each companion must be placed with its base matrix. Offline Torch scoring
-on multiple CUDA devices is a separate capability from native model serving.
+Offline Torch scoring on multiple CUDA devices has its own backend support.
 LoRA deltas continue to receive the original, unscaled inputs.
 
 The current optimizer/config and GGUF metadata schemas are version 2. Old
@@ -110,7 +114,7 @@ changing the weight distribution changes codec error. The native encoder, block
 layout and type IDs remain unchanged. An importance matrix `I` is transformed to
 `u*u*I` for encoding; this does not recapture activations through a quantized model.
 
-Normalization widths are 8, 16, 32, 64, 128, 256 or 512; iteration counts are 4, 8 or 16.
+Normalization widths are 4, 8, 16, 32, 64, 128, 256 or 512; iteration counts are 4, 8 or 16.
 Strength is finite in `[0,1]`. Strength zero produces an identity normalization diagonal but remains a
 conditioned candidate, distinct from a stock candidate. Optional post-encoding
 scale refinement can still change that diagonal when explicitly enabled. Normalizer
@@ -331,7 +335,7 @@ Ordinary candidates require `generator: "sinq"`, `strip_width`, `iterations`
 and `strength`. AWQ candidates additionally require `generator: "awq"`,
 `correction` (`weight_activation` or `activation_only`), `alpha` and `lambda`.
 All three floating parameters are finite in `[0,1]`. Widths are
-8/16/32/64/128/256/512; iterations are 4/8/16. AWQ requires verified activations via
+4/8/16/32/64/128/256/512; iterations are 4/8/16. AWQ requires verified activations via
 `inputs.activation_manifest`; ordinary SINQ needs neither activations nor local
 scores. There is no implicit ordinary candidate or AWQ alpha grid.
 

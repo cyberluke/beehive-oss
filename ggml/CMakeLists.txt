@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("ggml" C CXX ASM)
 
 ### GGML Version
-set(GGML_VERSION_MAJOR 0)
-set(GGML_VERSION_MINOR 28)
+set(GGML_VERSION_MAJOR 1)
+set(GGML_VERSION_MINOR 2)
 set(GGML_VERSION_PATCH 0)
 set(GGML_VERSION_BASE "${GGML_VERSION_MAJOR}.${GGML_VERSION_MINOR}.${GGML_VERSION_PATCH}")
 
@@ -150,9 +150,19 @@ message(DEBUG "INS_ENB             : ${INS_ENB}")
 
 option(GGML_CPU_HBM          "ggml: use memkind for CPU HBM" OFF)
 option(GGML_CPU_REPACK       "ggml: use runtime weight conversion of Q4_0 to Q4_X_X" ON)
+option(GGML_WUKONG_ASM       "ggml: build experimental NASM Wukong Q8_0 microkernels" OFF)
+option(GGML_WUKONG_BDVER2_ASM "ggml: build Piledriver 128-bit XOP+FMA4+F16C GAS Q8_0/Q4_K microkernels" OFF)
+set(GGML_BDVER2_SCHED_FLAGS "" CACHE STRING "ggml: optional compiler scheduler/tuning flags for Piledriver (bdver2) targets")
+set(GGML_BDVER2_REPACK_FLAGS "" CACHE STRING "ggml: optional per-TU compiler flags for repack.cpp on Piledriver (bdver2)")
+set(GGML_BDVER2_OPS_FLAGS "" CACHE STRING "ggml: optional per-TU compiler flags for ops.cpp on Piledriver (bdver2)")
 option(GGML_CPU_KLEIDIAI     "ggml: use KleidiAI optimized kernels if applicable" OFF)
 option(GGML_SSE42            "ggml: enable SSE 4.2"          ${INS_ENB})
+option(GGML_SSE4A            "ggml: enable AMD SSE4a"          OFF)
 option(GGML_AVX              "ggml: enable AVX"              ${INS_ENB})
+option(GGML_F16C             "ggml: enable F16C"             ${INS_ENB})
+option(GGML_FMA              "ggml: enable FMA"              ${INS_ENB})
+option(GGML_FMA4             "ggml: enable AMD FMA4"           OFF)
+option(GGML_XOP              "ggml: enable AMD XOP"            OFF)
 option(GGML_AVX_VNNI         "ggml: enable AVX-VNNI"         OFF)
 option(GGML_AVX2             "ggml: enable AVX2"             ${INS_ENB})
 option(GGML_BMI2             "ggml: enable BMI2"             ${INS_ENB})
@@ -160,6 +170,48 @@ option(GGML_AVX512           "ggml: enable AVX512F"          OFF)
 option(GGML_AVX512_VBMI      "ggml: enable AVX512-VBMI"      OFF)
 option(GGML_AVX512_VNNI      "ggml: enable AVX512-VNNI"      OFF)
 option(GGML_AVX512_BF16      "ggml: enable AVX512-BF16"      OFF)
+
+# Experimental NASM WTKF path. This is deliberately default-OFF and isolated
+# from the promoted C++ 4x4 default.
+if (GGML_WUKONG_ASM)
+    if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        message(FATAL_ERROR "GGML_WUKONG_ASM is x86-64 only (got ${CMAKE_SYSTEM_PROCESSOR})")
+    endif()
+    find_program(GGML_WUKONG_NASM
+        NAMES nasm nasm.exe
+        HINTS
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tools/nasm/nasm-2.16.03"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/nasm/nasm-2.16.03"
+    )
+    if (NOT GGML_WUKONG_NASM)
+        message(FATAL_ERROR "GGML_WUKONG_ASM=ON requires NASM 2.16.03 (set GGML_WUKONG_NASM or install it in tools/nasm/nasm-2.16.03)")
+    endif()
+    execute_process(
+        COMMAND "${GGML_WUKONG_NASM}" -v
+        OUTPUT_VARIABLE GGML_WUKONG_NASM_VERSION
+        ERROR_VARIABLE GGML_WUKONG_NASM_VERSION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if (NOT GGML_WUKONG_NASM_VERSION MATCHES "2\\.16\\.03")
+        message(FATAL_ERROR "GGML_WUKONG_ASM requires the pinned NASM 2.16.03, got: ${GGML_WUKONG_NASM_VERSION}")
+    endif()
+    set(CMAKE_ASM_NASM_COMPILER "${GGML_WUKONG_NASM}" CACHE FILEPATH "NASM compiler" FORCE)
+    if (NOT CMAKE_ASM_NASM_FLAGS)
+        set(CMAKE_ASM_NASM_FLAGS "-Ox")
+    endif()
+    enable_language(ASM_NASM)
+endif()
+
+if (GGML_WUKONG_BDVER2_ASM)
+    if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+        message(FATAL_ERROR "GGML_WUKONG_BDVER2_ASM is x86-64 only (got ${CMAKE_SYSTEM_PROCESSOR})")
+    endif()
+    if (MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "GGML_WUKONG_BDVER2_ASM=ON requires GCC or Clang (GAS .S assembler)")
+    endif()
+    enable_language(ASM)
+endif()
+
 if (NOT MSVC)
     # in MSVC F16C and FMA is implied with AVX2/AVX512
     option(GGML_FMA          "ggml: enable FMA"              ${INS_ENB})
@@ -285,8 +337,8 @@ function(ggml_cuda_get_fattn_vec_default_pairs OUT_VAR)
     set(_types_3 q3_1 q3_0)
     set(_types_2 q2_1 q2_0s)
 
-    # Homogeneous F16/BF16 pairs cover KVarN and standard precision tails.
-    set(_pairs f16:f16 bf16:bf16)
+    # Exact tails and upstream FP8 caches keep their homogeneous pairs.
+    set(_pairs f16:f16 bf16:bf16 f8_e4m3:f8_e4m3)
     foreach(PAIR ${GGML_CUDA_KVARN_DEFAULT_PAIRS})
         if (NOT PAIR MATCHES "^k([0-9]+)-v([0-9]+)$")
             message(FATAL_ERROR "Invalid KVarN default pair: ${PAIR}")
@@ -315,8 +367,8 @@ function(ggml_cuda_get_fattn_vec_default_pairs OUT_VAR)
     endforeach()
 
     list(LENGTH _pairs _pair_count)
-    if (NOT _pair_count EQUAL 50)
-        message(FATAL_ERROR "Default CUDA FA vec policy expected 50 pairs, got ${_pair_count}")
+    if (NOT _pair_count EQUAL 51)
+        message(FATAL_ERROR "Default CUDA FA vec policy expected 51 pairs, got ${_pair_count}")
     endif()
 
     set(${OUT_VAR} ${_pairs} PARENT_SCOPE)
@@ -326,6 +378,7 @@ option(GGML_HIP                             "ggml: use HIP"                     
 option(GGML_HIP_GRAPHS                      "ggml: use HIP graph"                              ON)
 option(GGML_HIP_RCCL                        "ggml: use ROCm Collective Comm. Library"         OFF)
 option(GGML_HIP_NO_VMM                      "ggml: do not try to use HIP VMM"                 ON)
+option(GGML_HRX                             "ggml: use HRX (experimental)"                    OFF)
 option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in MMQ"           ON)
 option(GGML_HIP_EXPORT_METRICS              "ggml: enable kernel perf metrics output"         OFF)
 option(GGML_MUSA_GRAPHS                     "ggml: use MUSA graph, experimental, unstable"    OFF)
@@ -337,6 +390,7 @@ option(GGML_VULKAN_MEMORY_DEBUG             "ggml: enable Vulkan memory debug ou
 option(GGML_VULKAN_SHADER_DEBUG_INFO        "ggml: enable Vulkan shader debug info"           OFF)
 option(GGML_VULKAN_VALIDATE                 "ggml: enable Vulkan validation"                  OFF)
 option(GGML_VULKAN_RUN_TESTS                "ggml: run Vulkan tests"                          OFF)
+set   (GGML_VULKAN_SPIRV_INCLUDE_DIR "" CACHE PATH "ggml: override the SPIRV-Headers include directory")
 option(GGML_WEBGPU                          "ggml: use WebGPU"                                OFF)
 option(GGML_WEBGPU_DEBUG                    "ggml: enable WebGPU debug output"                OFF)
 option(GGML_WEBGPU_CPU_PROFILE              "ggml: enable WebGPU profiling (CPU)"             OFF)
@@ -377,6 +431,8 @@ option(GGML_OPENCL                          "ggml: use OpenCL"                  
 option(GGML_OPENCL_PROFILING                "ggml: use OpenCL profiling (increases overhead)" OFF)
 option(GGML_OPENCL_EMBED_KERNELS            "ggml: embed kernels"                             ON)
 option(GGML_OPENCL_USE_ADRENO_KERNELS       "ggml: use optimized kernels for Adreno"          ON)
+option(GGML_OPENCL_USE_ADRENO_BIN_KERNELS   "ggml: load the Adreno binary kernel library"     ON)
+option(GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH "ggml: fetch the Adreno binary kernel library"    ON)
 set   (GGML_OPENCL_TARGET_VERSION "300" CACHE STRING
                                             "ggml: OpenCL API version to target")
 
@@ -540,7 +596,9 @@ if (MSVC)
     )
     function(configure_msvc_target target_name)
         if(TARGET ${target_name})
-            target_compile_options(${target_name} PRIVATE ${MSVC_WARNING_FLAGS})
+            foreach(msvc_flag IN LISTS MSVC_WARNING_FLAGS)
+                target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${msvc_flag}>")
+            endforeach()
             target_compile_options(${target_name} PRIVATE ${MSVC_COMPILE_OPTIONS})
         endif()
     endfunction()

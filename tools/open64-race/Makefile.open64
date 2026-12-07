@@ -1,0 +1,64 @@
+# Standalone multi-compiler racing Makefile for AMD bdver2 (Opteron 6328)
+# Compiles isolated competing .o kernel objects from the SAME C99/C-ABI source:
+#   - Open64 (opencc -march=bdver2 -O3 -mxop -mfma4 -mavx)
+#   - Clang  (clang -march=bdver2 -O3 -mxop -mfma4 -mfma -mavx)
+#   - GCC    (gcc   -march=bdver2 -O3 -mxop -mfma4 -mfma -mavx)
+# and links them head-to-head against the scalar C99 oracle into beehive-open64-race.
+
+OPENCC  ?= $(HOME)/open64-rw2/opt/bin/opencc
+CLANG   ?= $(HOME)/toolchains/clang23/bin/clang
+GCC     ?= gcc
+GXX     ?= g++
+
+OPENCC_INC ?= $(HOME)/open64-rw2/opt/open64-gcc-4.2.0/lib/gcc/x86_64-linux-gnu/4.2.0/include
+OPEN64_FLAGS ?= -O3 -fPIC -march=bdver2 -mssse3 -mxop -mfma4 -mavx -INLINE:all=ON:aggressive=ON:ignore_bloat=ON:max_pu_size_inline=8000 -OPT:Olimit=0 -std=c99 -isystem $(OPENCC_INC)
+CLANG_FLAGS  ?= -O3 -fPIC -march=bdver2 -mno-avx2 -mno-lwp -mprefer-vector-width=128 -mxop -mfma4 -mfma -mf16c -mavx -mllvm -unroll-threshold=300 -std=c99
+GCC_FLAGS    ?= -O3 -fPIC -march=bdver2 -mno-avx2 -mno-lwp -mprefer-vector-width=128 -mxop -mfma4 -mfma -mf16c -mavx -fschedule-insns -fsched-pressure -std=c99
+
+OUT_DIR ?= build-race
+
+all: $(OUT_DIR)/beehive-open64-race $(OUT_DIR)/race_kernels_open64.s
+
+$(OUT_DIR):
+	mkdir -p $(OUT_DIR)
+
+$(OUT_DIR)/race_kernels_ref.o: race_kernels_ref.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC) -O2 -std=c99 -c $< -o $@
+
+$(OUT_DIR)/race_kernels_open64.s: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(OPENCC) $(OPEN64_FLAGS) -S $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_open64 \
+		-DRACE_PROVIDER_NAME='"open64-bdver2"'
+
+$(OUT_DIR)/race_kernels_open64.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(OPENCC) $(OPEN64_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_open64 \
+		-DRACE_PROVIDER_NAME='"open64-bdver2"'
+
+$(OUT_DIR)/race_kernels_clang.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(CLANG) $(CLANG_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_clang \
+		-DRACE_PROVIDER_NAME='"clang-bdver2"'
+
+$(OUT_DIR)/race_kernels_gcc.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC) $(GCC_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_gcc \
+		-DRACE_PROVIDER_NAME='"gcc-bdver2"'
+
+$(OUT_DIR)/open64_race_bench.o: open64_race_bench.cpp open64_race_abi.h | $(OUT_DIR)
+	$(GXX) -O2 -std=c++17 \
+		-DBEEHIVE_RACE_HAS_OPEN64=1 \
+		-DBEEHIVE_RACE_HAS_CLANG=1 \
+		-DBEEHIVE_RACE_HAS_GCC=1 \
+		-c $< -o $@
+
+$(OUT_DIR)/beehive-open64-race: \
+		$(OUT_DIR)/race_kernels_ref.o \
+		$(OUT_DIR)/race_kernels_open64.o \
+		$(OUT_DIR)/race_kernels_clang.o \
+		$(OUT_DIR)/race_kernels_gcc.o \
+		$(OUT_DIR)/open64_race_bench.o
+	$(GXX) $^ $(wildcard $(HOME)/open64-rw2/opt/lib/libacml_mv_exp.a) -o $@ -lm
+
+clean:
+	rm -rf $(OUT_DIR)

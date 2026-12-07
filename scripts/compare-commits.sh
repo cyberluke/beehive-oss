@@ -54,7 +54,13 @@ function run {
     rm -fr ${dir} > /dev/null
     cmake -B ${dir} -S . ${CMAKE_OPTS} > /dev/null
     cmake --build ${dir} -t $target -j $(nproc) > /dev/null
-    ${dir}/bin/$target $run_args | sqlite3 "$db_file"
+    # Current commits brand the executable as beehive-bench; older commits use
+    # the upstream llama-bench name. The CMake target name is unchanged.
+    bin_name=$target
+    if [ -x "${dir}/bin/beehive-bench" ]; then
+        bin_name="beehive-bench"
+    fi
+    ${dir}/bin/$bin_name $run_args | sqlite3 "$db_file"
 }
 
 git checkout $commit1 > /dev/null

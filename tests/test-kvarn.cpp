@@ -3,6 +3,7 @@
 #include "llama-memory.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "../ggml/src/ggml-vulkan/fattn-kvarn-route-policy.h"
 
 #include <algorithm>
@@ -2261,7 +2262,9 @@ static std::vector<float> test_native_flash_attention_output(
         bool           non_causal_holes = false,
         int            visible_from = 0,
         int            n_stream = 1,
-        bool           staged_swa_tail = false) {
+        bool           staged_swa_tail = false,
+        bool           sparse_body_mask = false,
+        bool           sparse_body_hint = false) {
     require(n_stream > 0, "native FA: invalid stream count");
     require(n_stream == 1 || (exact_tail_tokens == 0 && explicit_stage_slot < 0 && indirect_offset == 0),
             "native FA: multistream fixture does not support exact tails or indirect slots");
@@ -2368,6 +2371,10 @@ static std::vector<float> test_native_flash_attention_output(
     ggml_tensor * sinks = force_generic ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_q_heads) : nullptr;
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(head_dim)), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(out, sinks);
+    if (sparse_body_hint) {
+        require(sparse_body_mask, "native FA: sparse hint requires a bounded mask");
+        ggml_flash_attn_ext_set_n_kv_max(out, (n_kv + 256)/257);
+    }
     out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK] = window_chunk;
     if (native_view || materialized_graph) {
         out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] =
@@ -2449,7 +2456,7 @@ static std::vector<float> test_native_flash_attention_output(
     if (native_view && non_causal_mask) {
         out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_NON_CAUSAL_MASK] = 1;
     }
-    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
     if (use_output_rot) {
         out = apply_kvarn_wht_head(ctx, out, head_dim);
     }
@@ -2555,8 +2562,11 @@ static std::vector<float> test_native_flash_attention_output(
             const bool visible = non_causal_mask
                 ? dflash_visible
                 : ikv <= iq + n_kv - n_q;
+            // Leave the first eight-query tile completely masked in the body,
+            // with exact-tail values still visible for all its queries.
+            const bool selected = !sparse_body_mask || (iq >= 8 && (ikv + 29 * iq) % 257 == 0);
             mask_data[(size_t) siq * n_kv + ikv] = ggml_fp32_to_fp16(
-                    !exact_tail_bodyless && visible ? 0.0f : -INFINITY);
+                    !exact_tail_bodyless && visible && selected ? 0.0f : -INFINITY);
         }
     }
 
@@ -2820,7 +2830,7 @@ static std::vector<float> test_native_flash_attention_segmented_output(
         body_meta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, n_q_heads, n_q, n_stream);
         out->src[8] = body_meta;
     }
-    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
 
     ggml_cgraph * store_graph = nullptr;
     if (!native_view) {
@@ -3604,10 +3614,195 @@ static void test_native_flash_attention_portable_backend(
     std::printf("test-kvarn: %s direct KVarN FlashAttention parity OK\n", backend_label);
 }
 
+static void test_kvarn_cpu_use_ref_and_multislice_parity() {
+    ggml_backend_t cpu_fast = init_test_backend(GGML_BACKEND_DEVICE_TYPE_CPU, true);
+    ggml_backend_t cpu_ref  = init_test_backend(GGML_BACKEND_DEVICE_TYPE_CPU, true);
+    ggml_backend_cpu_set_n_threads(cpu_fast, 7);
+    ggml_backend_cpu_set_n_threads(cpu_ref, 4);
+    ggml_backend_cpu_set_use_ref(cpu_ref, true);
+
+    struct parity_cfg {
+        int head_dim;
+        int bk;
+        int bv;
+        int n_q;
+        int n_qh;
+        int n_kvh;
+        int n_kv;
+        int tail;
+        bool swa;
+        bool non_causal_mask;
+        int visible_from;
+        int n_stream;
+    };
+    const parity_cfg cfgs[] = {
+        { 128, 4, 4,  1, 12, 4, 1024, 128, false, false,    0, 1 },
+        { 256, 4, 4,  1,  8, 2, 1024, 128, false, false,    0, 1 },
+        { 256, 4, 2,  1,  8, 2, 1024, 128, false, false,    0, 1 },
+        { 256, 8, 3,  1,  8, 2,  643, 128, false, false,    0, 1 },
+        { 256, 4, 4,  8,  8, 2, 1024, 128, false, false,    0, 1 },
+        { 512, 4, 4,  1,  8, 2,  643, 128, false, false,    0, 1 },
+        { 512, 4, 4,  4,  8, 2,  643, 128, false, false,    0, 1 },
+        // d=4096 prefill (hits can_pf_rb directly) + decode (Aion D128 gqa=3 & Bonsai-2 D256 gqa=4)
+        { 128, 4, 4, 32,  6, 2, 4096,   0, false, false,    0, 1 },
+        { 128, 4, 4,  1,  6, 2, 4096,   0, false, false,    0, 1 },
+        { 256, 4, 4, 32,  8, 2, 4096,   0, false, false,    0, 1 },
+        { 256, 4, 4,  1,  8, 2, 4096,   0, false, false,    0, 1 },
+        // SWA=2048 + n_kv > 2048 multi-batch prefill+decode (windowed mask & swa=true ring)
+        { 128, 4, 4, 32,  6, 2, 4096, 128, false,  true, 2048, 1 },
+        { 128, 4, 4,  1,  6, 2, 4096, 128, false,  true, 2048, 1 },
+        { 128, 4, 4, 32,  6, 2, 2560,   0,  true, false,    0, 2 },
+        { 128, 4, 4,  1,  6, 2, 2560,   0,  true, false,    0, 2 },
+    };
+    for (const auto & c : cfgs) {
+        const std::vector<float> expected = test_native_flash_attention_output(
+                cpu_ref, true, true, c.head_dim, c.bk, c.bv, c.n_q,
+                c.n_qh, c.n_kvh, c.n_kv, 6, c.swa, nullptr, false, c.tail,
+                false, GGML_TYPE_F16, 0, false, true,
+                -1, false, c.non_causal_mask, false, 0, 0, false, c.visible_from, c.n_stream);
+        const std::vector<float> actual = test_native_flash_attention_output(
+                cpu_fast, true, true, c.head_dim, c.bk, c.bv, c.n_q,
+                c.n_qh, c.n_kvh, c.n_kv, 6, c.swa, nullptr, false, c.tail,
+                false, GGML_TYPE_F16, 0, false, true,
+                -1, false, c.non_causal_mask, false, 0, 0, false, c.visible_from, c.n_stream);
+        require_close_f32_rmse(actual, expected, 2e-4f,
+                "CPU KVarN use_ref vs fast/multislice/unaligned parity mismatch");
+    }
+
+    // Regression: FLASH_ATTN_EXT with I32 kv_rows (n_kv_cols < nek1 < 512) and nth dividing head counts
+    // must not enter NUMA TP slice with nek1 bounds.
+    {
+        const int64_t hs = 128;
+        const int64_t n_qh = 16;
+        const int64_t n_kvh = 8;
+        const int64_t nek1 = 256;
+        const int64_t n_kv_cols = 32;
+        auto run_kv_rows = [&](ggml_backend_t backend) {
+            ggml_init_params p = { 8 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, 1, n_qh, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, nek1, n_kvh, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, nek1, n_kvh, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_cols, 1, 1, 1);
+            ggml_tensor * r = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv_cols);
+            ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f / std::sqrt(float(hs)), 0.0f, 0.0f);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            require(buf != nullptr, "kv_rows regression alloc failed");
+
+            std::vector<float> qd(ggml_nelements(q));
+            for (size_t i = 0; i < qd.size(); ++i) qd[i] = std::sin(0.07f * float(i + 1));
+            std::vector<ggml_fp16_t> kd(ggml_nelements(k)), vd(ggml_nelements(v)), md(n_kv_cols);
+            for (size_t i = 0; i < kd.size(); ++i) {
+                kd[i] = ggml_fp32_to_fp16(std::cos(0.03f * float(i + 1)));
+                vd[i] = ggml_fp32_to_fp16(std::sin(0.05f * float(i + 3)));
+            }
+            for (int64_t i = 0; i < n_kv_cols; ++i) {
+                md[i] = ggml_fp32_to_fp16((i % 7 == 0) ? -INFINITY : 0.0f);
+            }
+            std::vector<int32_t> rd(n_kv_cols);
+            for (int64_t i = 0; i < n_kv_cols; ++i) {
+                rd[i] = int32_t((i * 5 + 3) % nek1);
+            }
+            ggml_backend_tensor_set(q, qd.data(), 0, qd.size() * sizeof(float));
+            ggml_backend_tensor_set(k, kd.data(), 0, kd.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v, vd.data(), 0, vd.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(m, md.data(), 0, md.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(r, rd.data(), 0, rd.size() * sizeof(int32_t));
+
+            require(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "kv_rows compute failed");
+            std::vector<float> outd(ggml_nelements(out));
+            ggml_backend_tensor_get(out, outd.data(), 0, outd.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return outd;
+        };
+        ggml_backend_cpu_set_n_threads(cpu_fast, 8);
+        const std::vector<float> actual   = run_kv_rows(cpu_fast);
+        const std::vector<float> expected = run_kv_rows(cpu_ref);
+        require_close_f32_rmse(actual, expected, 1e-4f,
+                "FLASH_ATTN_EXT kv_rows (n_kv_cols < nek1 < 512) differs from use_ref");
+    }
+
+    ggml_backend_free(cpu_ref);
+    ggml_backend_free(cpu_fast);
+    std::printf("test-kvarn: CPU use_ref / multislice / unaligned / kv_rows parity OK\n");
+}
+
 static void test_native_flash_attention_cpu() {
     ggml_backend_t cpu_backend = init_test_backend(GGML_BACKEND_DEVICE_TYPE_CPU, true);
     test_native_flash_attention_portable_backend(cpu_backend, cpu_backend, "CPU");
+
+    auto set_env_var = [](const char * k, const char * v) {
+#ifdef _WIN32
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+    };
+    const struct {
+        const char * qk_mode;
+        const char * pv_mode;
+        float rmse_tol;
+    } int_modes[] = {
+        { "1", "0", 1.5e-2f },
+        { "2", "0", 1.0e-2f },
+        { "0", "1", 1.5e-2f },
+        { "0", "2", 1.0e-2f },
+        { "1", "1", 2.0e-2f },
+        { "2", "2", 1.0e-2f },
+    };
+    for (const auto & im : int_modes) {
+        set_env_var("BEEHIVE_KVARN_INT_QK", im.qk_mode);
+        set_env_var("BEEHIVE_KVARN_INT_PV", im.pv_mode);
+        for (int head_dim : { 64, 128, 256, 512 }) {
+            for (int gqa : { 3, 4 }) {
+                const std::vector<float> expected = test_native_flash_attention_output(
+                        cpu_backend, false, true, head_dim, 4, 4, 1,
+                        2 * gqa, 2, 512, 3, false, nullptr, false, 128,
+                        false, GGML_TYPE_F16, 0, false, true);
+                const std::vector<float> actual = test_native_flash_attention_output(
+                        cpu_backend, true, true, head_dim, 4, 4, 1,
+                        2 * gqa, 2, 512, 3, false, nullptr, false, 128,
+                        false, GGML_TYPE_F16, 0, false, true);
+                require_close_f32_rmse(actual, expected, im.rmse_tol,
+                        "KVarN CPU integer QK/PV parity differs from materialized reference");
+            }
+        }
+    }
+    set_env_var("BEEHIVE_KVARN_INT_QK", "0");
+    set_env_var("BEEHIVE_KVARN_INT_PV", "0");
+
+    // Pass III: n_kv=2048 multi-thread (use_kvarn_split, n_threads=8) parity for D=128 gqa=3 & D=256 gqa=4
+    ggml_backend_cpu_set_n_threads(cpu_backend, 8);
+    for (const auto & im : int_modes) {
+        set_env_var("BEEHIVE_KVARN_INT_QK", im.qk_mode);
+        set_env_var("BEEHIVE_KVARN_INT_PV", im.pv_mode);
+        const struct { int head_dim; int gqa; int n_kv_heads; bool indirect; int tail; } split_cases[] = {
+            { 128, 3, 2, false, 0   },
+            { 128, 3, 8, true,  128 },
+            { 256, 4, 2, false, 0   },
+            { 256, 4, 4, true,  128 },
+        };
+        for (const auto & sc : split_cases) {
+            const std::vector<float> expected = test_native_flash_attention_output(
+                    cpu_backend, false, true, sc.head_dim, 4, 4, 1,
+                    sc.n_kv_heads * sc.gqa, sc.n_kv_heads, 2048, 3, false, nullptr, sc.indirect, sc.tail,
+                    false, GGML_TYPE_F16, 0, false, true);
+            const std::vector<float> actual = test_native_flash_attention_output(
+                    cpu_backend, true, true, sc.head_dim, 4, 4, 1,
+                    sc.n_kv_heads * sc.gqa, sc.n_kv_heads, 2048, 3, false, nullptr, sc.indirect, sc.tail,
+                    false, GGML_TYPE_F16, 0, false, true);
+            require_close_f32_rmse(actual, expected, im.rmse_tol,
+                    "KVarN CPU n_kv=2048 n_threads=8 integer QK/PV parity differs from materialized reference");
+        }
+    }
+    set_env_var("BEEHIVE_KVARN_INT_QK", "0");
+    set_env_var("BEEHIVE_KVARN_INT_PV", "0");
+    std::printf("test-kvarn: CPU integer QK/PV (G1/G2 D=64..512 & n_kv=2048 t=8) parity OK\n");
     ggml_backend_free(cpu_backend);
+    test_kvarn_cpu_use_ref_and_multislice_parity();
 }
 
 static void test_dflash_non_causal_attention_parity() {
@@ -4588,6 +4783,21 @@ static void test_native_flash_attention_prefill_route_parity() {
                 "generic and windowed KVarN prefill routes disagree for a 2048-token serving tail");
     }
 
+    const auto sparse_body_output = [&](bool sparse_hint) {
+        return test_native_flash_attention_output(
+                gpu_backend, true, true, 256, 4, 4, 512, 8, 1,
+                4096, 3, false, nullptr, false, 640, true,
+                GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                4096, false, 0, 1, false, true, sparse_hint);
+    };
+    const std::vector<float> dense = sparse_body_output(false);
+    const std::vector<float> sparse = sparse_body_output(true);
+    require_close_f32_rmse(sparse, dense, 3e-4f,
+            "sparse KVarN prefill differs from dense KVarN with an exact tail");
+    require(std::equal(dense.begin(), dense.begin() + 8*8*256, sparse.begin()),
+            "sparse KVarN prefill changed exact-tail-only rows");
+    std::printf("test-kvarn: sparse windowed body and exact-tail parity OK\n");
+
     ggml_backend_free(gpu_backend);
 }
 
@@ -4818,8 +5028,8 @@ static void test_flash_attn_kvarn_domain_isolated_gpu(int n_kv) {
     ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 4, 1, 1);
     ggml_tensor * plain = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.0625f, 0.0f, 0.0f);
     ggml_tensor * tagged = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.0625f, 0.0f, 0.0f);
-    ggml_flash_attn_ext_set_prec(plain, GGML_PREC_F32);
-    ggml_flash_attn_ext_set_prec(tagged, GGML_PREC_F32);
+    ggml_prec_set_acc(plain, GGML_PREC_F32);
+    ggml_prec_set_acc(tagged, GGML_PREC_F32);
     ggml_flash_attn_ext_set_n_kv_max(tagged, 0);
     tagged->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] =
             GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED_K_ORIGINAL_V;

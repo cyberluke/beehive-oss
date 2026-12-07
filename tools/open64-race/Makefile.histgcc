@@ -1,0 +1,135 @@
+# Standalone Historical GCC (4.7.4 / 4.8.5 / 4.9.4) vs Modern Compiler C-ABI Race Makefile
+# Compiles isolated competing .o kernel objects from tools/open64-race/race_kernels_c99.c
+# and links them into:
+#   1) beehive-histgcc-race     : scalar-ref + gcc-4.7.4 + gcc-4.8.5 + gcc-4.9.4 + gcc-13.3
+#   2) beehive-histgcc-vs-mod   : scalar-ref + best historical gcc + llvm24_patched + gcc-13.3 + open64-5.0
+#
+# Usage on AMD bdver2 (Opteron 6328):
+#   make -f Makefile.histgcc all
+#   python3 ~/beellama-campaign/scripts/audit-bdver2-isa.py --require-xop build-histgcc/race_kernels_*.o
+
+HIST_PREFIX ?= $(HOME)/hist-gcc-rw3/prefix
+GCC47 ?= $(HIST_PREFIX)/gcc-4.7.4/bin/gcc
+GCC48 ?= $(HIST_PREFIX)/gcc-4.8.5/bin/gcc
+GCC49 ?= $(HIST_PREFIX)/gcc-4.9.4/bin/gcc
+GCC13 ?= gcc
+GXX13 ?= g++
+CLANG ?= $(HOME)/toolchains/llvm-bdver2-patched/bin/clang
+OPENCC ?= $(HOME)/open64-rw2/opt/bin/opencc
+OPENCC_INC ?= $(HOME)/open64-rw2/opt/open64-gcc-4.2.0/lib/gcc/x86_64-linux-gnu/4.2.0/include
+
+# Historical GCC 4.7/4.8/4.9 use -mprefer-avx128 (before -mprefer-vector-width=128 in GCC 8+)
+HIST_GCC_FLAGS ?= -O3 -fPIC -march=bdver2 -mno-lwp -mprefer-avx128 -mxop -mfma4 -mfma -mf16c -mavx -fschedule-insns -fsched-pressure -std=c99
+GCC13_FLAGS    ?= -O3 -fPIC -march=bdver2 -mno-avx2 -mno-lwp -mprefer-vector-width=128 -mxop -mfma4 -mfma -mf16c -mavx -fschedule-insns -fsched-pressure -std=c99
+CLANG_FLAGS    ?= -O3 -fPIC -march=bdver2 -mno-avx2 -mno-lwp -mprefer-vector-width=128 -mxop -mfma4 -mfma -mf16c -mavx -mllvm -unroll-threshold=300 -std=c99
+OPEN64_FLAGS   ?= -O3 -fPIC -march=bdver2 -mssse3 -mxop -mfma4 -mavx -INLINE:all=ON:aggressive=ON:ignore_bloat=ON:max_pu_size_inline=8000 -OPT:Olimit=0 -std=c99 -isystem $(OPENCC_INC)
+
+OUT_DIR ?= build-histgcc
+BEST_HIST_GCC ?= $(GCC49)
+BEST_HIST_NAME ?= gcc-4.9.4
+
+HAS_47 := $(shell test -x "$(GCC47)" && echo 1 || echo 0)
+HAS_48 := $(shell test -x "$(GCC48)" && echo 1 || echo 0)
+HAS_49 := $(shell test -x "$(GCC49)" && echo 1 || echo 0)
+HAS_CLANG := $(shell test -x "$(CLANG)" && echo 1 || echo 0)
+HAS_OPENCC := $(shell test -x "$(OPENCC)" && echo 1 || echo 0)
+
+all: $(OUT_DIR)/beehive-histgcc-race $(OUT_DIR)/beehive-histgcc-vs-mod
+
+$(OUT_DIR):
+	mkdir -p $(OUT_DIR)
+
+$(OUT_DIR)/race_kernels_ref.o: race_kernels_ref.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC13) -O2 -std=c99 -c $< -o $@
+
+$(OUT_DIR)/race_kernels_gcc13.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC13) $(GCC13_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_gcc \
+		-DRACE_PROVIDER_NAME='"gcc-13.3"'
+
+ifeq ($(HAS_47),1)
+$(OUT_DIR)/race_kernels_gcc47.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC47) $(HIST_GCC_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_c99 \
+		-DRACE_PROVIDER_NAME='"gcc-4.7.4"'
+$(OUT_DIR)/race_kernels_gcc47.s: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC47) $(HIST_GCC_FLAGS) -S $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_c99 \
+		-DRACE_PROVIDER_NAME='"gcc-4.7.4"'
+HIST_OBJS += $(OUT_DIR)/race_kernels_gcc47.o
+HIST_DEFS += -DBEEHIVE_RACE_HAS_C99=1
+endif
+
+ifeq ($(HAS_48),1)
+$(OUT_DIR)/race_kernels_gcc48.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC48) $(HIST_GCC_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_open64 \
+		-DRACE_PROVIDER_NAME='"gcc-4.8.5"'
+$(OUT_DIR)/race_kernels_gcc48.s: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC48) $(HIST_GCC_FLAGS) -S $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_open64 \
+		-DRACE_PROVIDER_NAME='"gcc-4.8.5"'
+HIST_OBJS += $(OUT_DIR)/race_kernels_gcc48.o
+HIST_DEFS += -DBEEHIVE_RACE_HAS_OPEN64=1
+endif
+
+ifeq ($(HAS_49),1)
+$(OUT_DIR)/race_kernels_gcc49.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC49) $(HIST_GCC_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_clang \
+		-DRACE_PROVIDER_NAME='"gcc-4.9.4"'
+$(OUT_DIR)/race_kernels_gcc49.s: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(GCC49) $(HIST_GCC_FLAGS) -S $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_clang \
+		-DRACE_PROVIDER_NAME='"gcc-4.9.4"'
+HIST_OBJS += $(OUT_DIR)/race_kernels_gcc49.o
+HIST_DEFS += -DBEEHIVE_RACE_HAS_CLANG=1
+endif
+
+$(OUT_DIR)/open64_race_bench_hist.o: open64_race_bench.cpp open64_race_abi.h | $(OUT_DIR)
+	$(GXX13) -O2 -std=c++17 $(HIST_DEFS) -DBEEHIVE_RACE_HAS_GCC=1 -c $< -o $@
+
+$(OUT_DIR)/beehive-histgcc-race: \
+		$(OUT_DIR)/race_kernels_ref.o \
+		$(OUT_DIR)/race_kernels_gcc13.o \
+		$(HIST_OBJS) \
+		$(OUT_DIR)/open64_race_bench_hist.o
+	$(GXX13) $^ -o $@ -lm
+
+# Head-to-head: best historical GCC vs llvm24_patched vs gcc-13.3 vs open64-5.0
+ifeq ($(HAS_CLANG),1)
+$(OUT_DIR)/race_kernels_llvm24p.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(CLANG) $(CLANG_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_clang \
+		-DRACE_PROVIDER_NAME='"llvm24-bdver2"'
+MOD_OBJS += $(OUT_DIR)/race_kernels_llvm24p.o
+MOD_DEFS += -DBEEHIVE_RACE_HAS_CLANG=1
+endif
+
+ifeq ($(HAS_OPENCC),1)
+$(OUT_DIR)/race_kernels_open64.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(OPENCC) $(OPEN64_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_open64 \
+		-DRACE_PROVIDER_NAME='"open64-5.0"'
+MOD_OBJS += $(OUT_DIR)/race_kernels_open64.o
+MOD_DEFS += -DBEEHIVE_RACE_HAS_OPEN64=1
+endif
+
+$(OUT_DIR)/race_kernels_besthist.o: race_kernels_c99.c open64_race_abi.h | $(OUT_DIR)
+	$(BEST_HIST_GCC) $(HIST_GCC_FLAGS) -c $< -o $@ \
+		-DRACE_ENTRYPOINT=beehive_race_get_kernels_c99 \
+		-DRACE_PROVIDER_NAME='"$(BEST_HIST_NAME)"'
+
+$(OUT_DIR)/open64_race_bench_mod.o: open64_race_bench.cpp open64_race_abi.h | $(OUT_DIR)
+	$(GXX13) -O2 -std=c++17 -DBEEHIVE_RACE_HAS_C99=1 $(MOD_DEFS) -DBEEHIVE_RACE_HAS_GCC=1 -c $< -o $@
+
+$(OUT_DIR)/beehive-histgcc-vs-mod: \
+		$(OUT_DIR)/race_kernels_ref.o \
+		$(OUT_DIR)/race_kernels_gcc13.o \
+		$(OUT_DIR)/race_kernels_besthist.o \
+		$(MOD_OBJS) \
+		$(OUT_DIR)/open64_race_bench_mod.o
+	$(GXX13) $^ $(wildcard $(HOME)/open64-rw2/opt/lib/libacml_mv_exp.a) -o $@ -lm
+
+clean:
+	rm -rf $(OUT_DIR)

@@ -163,8 +163,8 @@ run_bench_case() {
   local log="$LOG_DIR/llama_bench_${log_suffix}.log"
   local ubatch_arg=""
   [ "$name" = "npu" ] && ubatch_arg="--ubatch-size 1024"
-  echo "=== [bench:$name] llama-bench --device $device (NDEV=$ndev) ==="
-  timeout 600 env GGML_HEXAGON_NDEV=$ndev ./bin/llama-bench \
+    echo "=== [bench:$name] beehive-bench --device $device (NDEV=$ndev) ==="
+    timeout 600 env GGML_HEXAGON_NDEV=$ndev ./bin/beehive-bench \
       -m "$MODEL_PATH" \
       --device "$device" \
       -ngl 99 \

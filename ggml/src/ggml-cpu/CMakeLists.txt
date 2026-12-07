@@ -31,6 +31,22 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/ggml-cpu.cpp
         ggml-cpu/repack.cpp
         ggml-cpu/repack.h
+        ggml-cpu/wukong-cpu.cpp
+        ggml-cpu/wukong-cpu.h
+        ggml-cpu/wukong-tmac.cpp
+        ggml-cpu/wukong-tmac.h
+        ggml-cpu/wukong-ternary.cpp
+        ggml-cpu/wukong-ternary.h
+        ggml-cpu/wukong-rsr.cpp
+        ggml-cpu/wukong-rsr.h
+        ggml-cpu/wukong-louver.cpp
+        ggml-cpu/wukong-louver.h
+        ggml-cpu/wukong-vlut.cpp
+        ggml-cpu/wukong-vlut.h
+        ggml-cpu/wukong-gdn-comp.cpp
+        ggml-cpu/wukong-gdn-comp.h
+        ggml-cpu/wukong-gdn-orion.cpp
+        ggml-cpu/wukong-gdn-orion.h
         ggml-cpu/hbm.cpp
         ggml-cpu/hbm.h
         ggml-cpu/quants.c
@@ -284,6 +300,26 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             ggml-cpu/arch/x86/quants.c
             ggml-cpu/arch/x86/repack.cpp
             )
+        if (GGML_WUKONG_ASM)
+            list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/x86/wukong-asm.asm)
+            set_source_files_properties(ggml-cpu/arch/x86/wukong-asm.asm PROPERTIES LANGUAGE ASM_NASM)
+            target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_WUKONG_ASM=1)
+        endif()
+        if (GGML_WUKONG_BDVER2_ASM)
+            list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/x86/wukong-asm-bdver2.S)
+            if (MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                set_source_files_properties(ggml-cpu/arch/x86/wukong-asm-bdver2.S PROPERTIES
+                    LANGUAGE ASM
+                    COMPILE_FLAGS "/clang:-march=bdver2"
+                )
+            else()
+                set_source_files_properties(ggml-cpu/arch/x86/wukong-asm-bdver2.S PROPERTIES
+                    LANGUAGE ASM
+                    COMPILE_FLAGS "-march=bdver2"
+                )
+            endif()
+            target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_WUKONG_BDVER2_ASM=1)
+        endif()
 
         if (MSVC)
             # instruction set detection for MSVC only
@@ -351,13 +387,50 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 # MSVC does not define macro __BMI2__
                 list(APPEND ARCH_DEFINITIONS __BMI2__ GGML_BMI2)
             endif()
+            if (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND GGML_XOP AND GGML_FMA4)
+                list(APPEND ARCH_FLAGS /clang:-march=bdver2 /clang:-mtune=bdver2 /clang:-mno-avx2 /clang:-mno-lwp /clang:-mprefer-vector-width=128)
+                if (GGML_BDVER2_SCHED_FLAGS)
+                    separate_arguments(_bdver2_sched_list UNIX_COMMAND "${GGML_BDVER2_SCHED_FLAGS}")
+                    foreach(_sf IN LISTS _bdver2_sched_list)
+                        list(APPEND ARCH_FLAGS "/clang:${_sf}")
+                    endforeach()
+                endif()
+                list(APPEND ARCH_DEFINITIONS GGML_FMA GGML_F16C GGML_FMA4 GGML_XOP GGML_SSE4A)
+            else()
+                if (GGML_SSE4A)
+                    list(APPEND ARCH_DEFINITIONS GGML_SSE4A)
+                    if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                        list(APPEND ARCH_FLAGS /clang:-msse4a)
+                    endif()
+                endif()
+                if (GGML_FMA4)
+                    list(APPEND ARCH_DEFINITIONS GGML_FMA4)
+                    if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                        list(APPEND ARCH_FLAGS /clang:-mfma4)
+                    endif()
+                endif()
+                if (GGML_XOP)
+                    list(APPEND ARCH_DEFINITIONS GGML_XOP)
+                    if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                        list(APPEND ARCH_FLAGS /clang:-mxop)
+                    endif()
+                endif()
+            endif()
         else ()
             if (GGML_NATIVE)
                 list(APPEND ARCH_FLAGS -march=native)
+                if (GGML_BDVER2_SCHED_FLAGS)
+                    separate_arguments(_bdver2_sched_list UNIX_COMMAND "${GGML_BDVER2_SCHED_FLAGS}")
+                    list(APPEND ARCH_FLAGS ${_bdver2_sched_list})
+                endif()
             else ()
                 if (GGML_SSE42)
                     list(APPEND ARCH_FLAGS -msse4.2)
                     list(APPEND ARCH_DEFINITIONS GGML_SSE42)
+                endif()
+                if (GGML_SSE4A)
+                    list(APPEND ARCH_FLAGS -msse4a)
+                    list(APPEND ARCH_DEFINITIONS GGML_SSE4A)
                 endif()
                 if (GGML_F16C)
                     list(APPEND ARCH_FLAGS -mf16c)
@@ -366,6 +439,21 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 if (GGML_FMA)
                     list(APPEND ARCH_FLAGS -mfma)
                     list(APPEND ARCH_DEFINITIONS GGML_FMA)
+                endif()
+                if (GGML_FMA4)
+                    list(APPEND ARCH_FLAGS -mfma4)
+                    list(APPEND ARCH_DEFINITIONS GGML_FMA4)
+                endif()
+                if (GGML_XOP)
+                    list(APPEND ARCH_FLAGS -mxop)
+                    list(APPEND ARCH_DEFINITIONS GGML_XOP)
+                endif()
+                if (GGML_XOP AND GGML_FMA4 AND NOT GGML_AVX2)
+                    list(APPEND ARCH_FLAGS -march=bdver2 -mtune=bdver2 -mno-avx2 -mno-lwp -mprefer-vector-width=128)
+                    if (GGML_BDVER2_SCHED_FLAGS)
+                        separate_arguments(_bdver2_sched_list UNIX_COMMAND "${GGML_BDVER2_SCHED_FLAGS}")
+                        list(APPEND ARCH_FLAGS ${_bdver2_sched_list})
+                    endif()
                 endif()
                 if (GGML_BMI2)
                     list(APPEND ARCH_FLAGS -mbmi2)
@@ -644,7 +732,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
 
         set(GGML_CPU_KLEIDIAI_AARCH64 OFF)
         if (GGML_SYSTEM_ARCH STREQUAL "ARM" AND
-            (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$") AND
+            (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|OHOS)$") AND
             (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm64-v8a)$" OR
              CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR
              CMAKE_GENERATOR_PLATFORM_LWR STREQUAL "arm64" OR
@@ -724,8 +812,42 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     endif()
 
     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
+    if (GGML_NATIVE OR (GGML_XOP AND GGML_FMA4 AND NOT GGML_AVX2))
+        if (GGML_BDVER2_REPACK_FLAGS)
+            separate_arguments(_bdver2_repack_list UNIX_COMMAND "${GGML_BDVER2_REPACK_FLAGS}")
+            set(_repack_tus ggml-cpu/repack.cpp)
+            if (GGML_SYSTEM_ARCH STREQUAL "x86")
+                list(APPEND _repack_tus ggml-cpu/arch/x86/repack.cpp)
+            endif()
+            list(REMOVE_ITEM GGML_CPU_SOURCES ${_repack_tus})
+            add_library(${GGML_CPU_NAME}-bdver2-repack OBJECT EXCLUDE_FROM_ALL ${_repack_tus})
+            set_target_properties(${GGML_CPU_NAME}-bdver2-repack PROPERTIES POSITION_INDEPENDENT_CODE ON)
+            target_compile_features(${GGML_CPU_NAME}-bdver2-repack PRIVATE cxx_std_17)
+            target_include_directories(${GGML_CPU_NAME}-bdver2-repack PRIVATE "$<TARGET_PROPERTY:${GGML_CPU_NAME},INCLUDE_DIRECTORIES>")
+            target_compile_definitions(${GGML_CPU_NAME}-bdver2-repack PRIVATE "$<TARGET_PROPERTY:${GGML_CPU_NAME},COMPILE_DEFINITIONS>")
+            target_compile_options(${GGML_CPU_NAME}-bdver2-repack PRIVATE ${ARCH_FLAGS} ${_bdver2_repack_list})
+            list(APPEND GGML_CPU_SOURCES "$<TARGET_OBJECTS:${GGML_CPU_NAME}-bdver2-repack>")
+            message(STATUS "  ${GGML_CPU_NAME}: per-TU repack.cpp flags: ${_bdver2_repack_list}")
+        endif()
+        if (GGML_BDVER2_OPS_FLAGS)
+            separate_arguments(_bdver2_ops_list UNIX_COMMAND "${GGML_BDVER2_OPS_FLAGS}")
+            list(REMOVE_ITEM GGML_CPU_SOURCES ggml-cpu/ops.cpp)
+            add_library(${GGML_CPU_NAME}-bdver2-ops OBJECT EXCLUDE_FROM_ALL ggml-cpu/ops.cpp)
+            set_target_properties(${GGML_CPU_NAME}-bdver2-ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
+            target_compile_features(${GGML_CPU_NAME}-bdver2-ops PRIVATE cxx_std_17)
+            target_include_directories(${GGML_CPU_NAME}-bdver2-ops PRIVATE "$<TARGET_PROPERTY:${GGML_CPU_NAME},INCLUDE_DIRECTORIES>")
+            target_compile_definitions(${GGML_CPU_NAME}-bdver2-ops PRIVATE "$<TARGET_PROPERTY:${GGML_CPU_NAME},COMPILE_DEFINITIONS>")
+            target_compile_options(${GGML_CPU_NAME}-bdver2-ops PRIVATE ${ARCH_FLAGS} ${_bdver2_ops_list})
+            list(APPEND GGML_CPU_SOURCES "$<TARGET_OBJECTS:${GGML_CPU_NAME}-bdver2-ops>")
+            message(STATUS "  ${GGML_CPU_NAME}: per-TU ops.cpp flags: ${_bdver2_ops_list}")
+        endif()
+    endif()
     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
-    target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
+    # ARCH_FLAGS are C/C++ compiler switches; ASM_NASM must not receive
+    # /arch:AVX2 or -mavx2. Keep NASM flags on the NASM source itself.
+    foreach(arch_flag IN LISTS ARCH_FLAGS)
+        target_compile_options(${GGML_CPU_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${arch_flag}>")
+    endforeach()
     target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 
     if (EMSCRIPTEN)

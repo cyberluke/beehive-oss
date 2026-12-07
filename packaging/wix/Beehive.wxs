@@ -1,0 +1,49 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Beehive OSS"
+           Manufacturer="NANOTRIK.AI"
+           Version="0.5.0.8"
+           UpgradeCode="c52a921d-723b-41ec-b28e-5b12871f3020"
+           Scope="perMachine"
+           Language="1033">
+
+    <SummaryInformation Description="Beehive OSS - High-Performance Native AI Inference Engine for NAI OS and LUSI" />
+
+    <Icon Id="BeehiveIcon" SourceFile="..\..\media\beehive.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BeehiveIcon" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="mszip" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="NaiFolder" Name="NAI">
+        <Directory Id="INSTALLFOLDER" Name="Beehive" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="MainExecutableGroup" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutableComponent" Guid="c52a921d-723b-41ec-b28e-5b12871f3021">
+        <File Id="BeehiveExe" Source="$(var.BinDir)\beehive.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ServerExecutableComponent" Guid="c52a921d-723b-41ec-b28e-5b12871f3022">
+        <File Id="BeehiveServerExe" Source="$(var.BinDir)\beehive-server.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="AppRegistryInfo" Guid="c52a921d-723b-41ec-b28e-5b12871f3023">
+        <RegistryValue Root="HKLM" Key="Software\NANOTRIK.AI\Beehive" Name="InstallPath" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\NANOTRIK.AI\Beehive" Name="Version" Type="string" Value="[ProductVersion]" />
+        <RegistryValue Root="HKLM" Key="Software\LUSI\Beehive" Name="EnginePath" Type="string" Value="[INSTALLFOLDER]beehive-server.exe" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppPayloadGroup" Directory="INSTALLFOLDER">
+      <Files Include="$(var.BinDir)\**">
+        <Exclude Files="$(var.BinDir)\beehive.exe" />
+        <Exclude Files="$(var.BinDir)\beehive-server.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Beehive OSS Engine" Level="1">
+      <ComponentGroupRef Id="MainExecutableGroup" />
+      <ComponentGroupRef Id="AppPayloadGroup" />
+    </Feature>
+  </Package>
+</Wix>

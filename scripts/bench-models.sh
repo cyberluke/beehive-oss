@@ -45,10 +45,10 @@ run_model() {
 
     printf "\n" | tee -a "$RESULTS"
 
-    printf -- "- \`llama-bench\`\n" | tee -a "$RESULTS"
+    printf -- "- \`beehive-bench\`\n" | tee -a "$RESULTS"
     printf "\n" | tee -a "$RESULTS"
 
-    ./bin/llama-bench \
+    ./bin/beehive-bench \
         -m "${HFF}" -fa 1 -ub 2048 \
         ${ARGS_B} | tee -a "$RESULTS"
 

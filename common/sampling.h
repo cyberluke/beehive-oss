@@ -96,13 +96,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 // returns at least 1 token, up to idxs.size()
 //
+bool common_sampler_can_verify_greedily(const struct common_sampler & sampler);
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,
         struct llama_context  * ctx,
         const std::vector<int> & idxs,
         const llama_tokens    & draft,
         bool                    grammar_first = false,
-        const common_sampler_accept_callback & on_accept = {});
+        const common_sampler_accept_callback & on_accept = {},
+        bool                    allow_greedy_verification = false);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, const common_sampler_accept_callback & on_accept = {});
@@ -136,7 +139,7 @@ std::string common_sampler_print(const struct common_sampler * gsmpl);
 // get a string representation of the last accepted tokens
 std::string common_sampler_prev_str(common_sampler * gsmpl, llama_context * ctx, int n);
 
-bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl);
+bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl, bool include_message = true);
 
 char        common_sampler_type_to_chr(enum common_sampler_type cnstr);
 std::string common_sampler_type_to_str(enum common_sampler_type cnstr);
@@ -152,6 +155,30 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
+
+bool llama_sampler_llg_get_sparse_mask(
+        struct llama_sampler * smpl,
+        const uint32_t **      out_mask,
+        size_t *               out_words,
+        uint32_t *             out_allowed);
+
+int32_t llama_sampler_llg_compute_ff_tokens(
+        struct llama_sampler * smpl,
+        llama_token *          out_tokens,
+        int32_t                max_tokens);
+
+// Grammar-aware sparse LM-head projection helper (sets ctx sparse vocab mask if allowed tokens <= threshold).
+bool common_sampler_prepare_sparse_mask(struct common_sampler * gsmpl, struct llama_context * ctx);
+
+// Compute deterministic grammar fast-forward tokens (empty if none or llguidance inactive).
+std::vector<llama_token> common_sampler_compute_ff_tokens(struct common_sampler * gsmpl, int32_t max_tokens);
+
+// Return the active grammar sampler for speculative filtering/forced-token probing when
+// grammar_should_apply() is true and grammar_lazy is false (nullptr otherwise).
+struct llama_sampler * common_sampler_get_active_grmr(
+        struct common_sampler * gsmpl,
+        const struct llama_vocab ** out_vocab = nullptr,
+        bool * out_has_logit_bias = nullptr);
 
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }

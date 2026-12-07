@@ -5,6 +5,7 @@
 
 #    include "llguidance.h"
 #    include <cmath>
+#    include <cstring>
 
 struct llama_sampler_llg {
     const llama_vocab * vocab;
@@ -250,11 +251,87 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
         /* .ctx   = */ ctx);
 }
 
+bool llama_sampler_llg_get_sparse_mask(
+        struct llama_sampler * smpl,
+        const uint32_t **      out_mask,
+        size_t *               out_words,
+        uint32_t *             out_allowed) {
+    if (!smpl || !smpl->iface || !smpl->iface->name ||
+        std::strcmp(smpl->iface->name(smpl), "llguidance") != 0) {
+        return false;
+    }
+    auto * ctx = (llama_sampler_llg *) smpl->ctx;
+    if (!ctx || !ctx->grammar || !ctx->vocab) {
+        return false;
+    }
+    const uint32_t * mask = llg_matcher_get_mask(ctx->grammar);
+    if (mask == nullptr) {
+        if (llg_matcher_compute_mask(ctx->grammar) != 0) {
+            return false;
+        }
+        mask = llg_matcher_get_mask(ctx->grammar);
+    }
+    if (!mask) {
+        return false;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(ctx->vocab);
+    if (n_vocab <= 0) {
+        return false;
+    }
+    const size_t n_words = ((size_t) n_vocab + 31) / 32;
+    uint32_t allowed = 0;
+    for (size_t w = 0; w < n_words; ++w) {
+        uint32_t v = mask[w];
+        if (w + 1 == n_words && (n_vocab & 31) != 0) {
+            v &= (1u << (n_vocab & 31)) - 1u;
+        }
+#if defined(_MSC_VER)
+        while (v) {
+            v &= (v - 1);
+            ++allowed;
+        }
+#else
+        allowed += (uint32_t) __builtin_popcount(v);
+#endif
+    }
+    if (out_mask)    *out_mask    = mask;
+    if (out_words)   *out_words   = n_words;
+    if (out_allowed) *out_allowed = allowed;
+    return true;
+}
+
+int32_t llama_sampler_llg_compute_ff_tokens(
+        struct llama_sampler * smpl,
+        llama_token *          out_tokens,
+        int32_t                max_tokens) {
+    if (!smpl || !out_tokens || max_tokens <= 0 || !smpl->iface || !smpl->iface->name ||
+        std::strcmp(smpl->iface->name(smpl), "llguidance") != 0) {
+        return 0;
+    }
+    auto * ctx = (llama_sampler_llg *) smpl->ctx;
+    if (!ctx || !ctx->grammar) {
+        return 0;
+    }
+    const size_t n = llg_matcher_compute_ff_tokens(
+        ctx->grammar,
+        reinterpret_cast<uint32_t *>(out_tokens),
+        static_cast<size_t>(max_tokens));
+    return static_cast<int32_t>(n);
+}
+
 #else
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab *, const char *, const char *) {
     LOG_WRN("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
     return nullptr;
+}
+
+bool llama_sampler_llg_get_sparse_mask(struct llama_sampler *, const uint32_t **, size_t *, uint32_t *) {
+    return false;
+}
+
+int32_t llama_sampler_llg_compute_ff_tokens(struct llama_sampler *, llama_token *, int32_t) {
+    return 0;
 }
 
 #endif  // LLAMA_USE_LLGUIDANCE

@@ -56,6 +56,8 @@
 /rpc-server
 /out/
 /tmp/
+# Generated assets and dependencies left behind by the upstream UI relocation.
+/tools/ui/
 /autogen-*.md
 /common/build-info.cpp
 
@@ -167,3 +169,6 @@ AGENTS.local.md
 /release-packages/*/
 /servers
 /.cert/
+
+.env
+.env.local

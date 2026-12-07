@@ -4,10 +4,10 @@ set -euo pipefail
 cmake --build build -j
 
 export LLAMA_CACHE=${LLAMA_CACHE:-$HOME/Library/Caches/llama.cpp}
-export LLAMA_SERVER_BIN_PATH=$PWD/build/bin/llama-server
+export LLAMA_SERVER_BIN_PATH=$PWD/build/bin/beehive-server
 
 if [ ! -x "$LLAMA_SERVER_BIN_PATH" ]; then
-    echo "Could not find llama-server binary at $LLAMA_SERVER_BIN_PATH"
+    echo "Could not find beehive-server binary at $LLAMA_SERVER_BIN_PATH"
     exit 1
 fi
 if [ ! -d "$LLAMA_CACHE" ]; then
@@ -16,7 +16,7 @@ if [ ! -d "$LLAMA_CACHE" ]; then
 fi
 
 export ARGS=(
-    --llama-baseline="$(which llama-server)"
+    --llama-baseline="$(which beehive-server)"
     --n 30
     --temp -1  # Leaves temperature parameter unset (use the server's default, e.g. 0.6 for ollama)
     --temp 0

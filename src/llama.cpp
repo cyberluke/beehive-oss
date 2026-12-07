@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
+#include "ggml-topology.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -126,6 +127,12 @@ void llama_backend_init(void) {
         LLAMA_LOG_INFO("%s: hybrid CPU detected (%d P-cores/%d threads, %d E-cores); pinned process to P-cores (mask=0x%llx)\n",
                 __func__, topo.p_cores_physical, topo.p_cores_logical, topo.e_cores_physical,
                 (unsigned long long) topo.active_mask);
+    }
+
+    {
+        char topo_diag[512] = {};
+        ggml_topology_format_diagnostics(topo_diag, sizeof(topo_diag));
+        LLAMA_LOG_INFO("%s: %s\n", __func__, topo_diag);
     }
 
     ggml_time_init();
