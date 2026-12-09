@@ -947,6 +947,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
         for (int i = 6; i < GGML_MAX_SRC; ++i) {
+            if (i == 8 && dst->src[8] && dst->src[8]->type == GGML_TYPE_F32) {
+                continue; // exact-tail body partial metadata output
+            }
             if (dst->src[i]) {
                 return BEST_FATTN_KERNEL_NONE;
             }
@@ -959,9 +962,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+        // Guard Q->ne[3] <= 2 so kv_rows prefill (ne[1]=1, ne[3]=n_tokens) uses MMA instead of vec<ncols=1>.
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            Q->ne[1] == 1 && Q->ne[3] <= 2 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
@@ -1148,8 +1152,9 @@ static bool ggml_cuda_flash_attn_ext_tail_pass_supported(int device, const ggml_
     const ggml_tensor * rd = dst->src[9];
     const ggml_tensor * kt = dst->src[5];
     const ggml_tensor * vt = dst->src[6];
-    const ggml_tensor * kt_current = dst->src[10];
-    const ggml_tensor * vt_current = dst->src[11];
+    const ggml_tensor * kv_rows_tail = dst->src[10] && dst->src[10]->type == GGML_TYPE_I32 ? dst->src[10] : nullptr;
+    const ggml_tensor * kt_current = kv_rows_tail ? nullptr : dst->src[10];
+    const ggml_tensor * vt_current = kv_rows_tail ? nullptr : dst->src[11];
     const int64_t tail_stride = dst->src[7]->ne[0];
     const int64_t compute_stride = ggml_cuda_tail_compute_stride(tail_stride);
     const int64_t body_map_offset = 6 + tail_stride;
@@ -1158,6 +1163,9 @@ static bool ggml_cuda_flash_attn_ext_tail_pass_supported(int device, const ggml_
         return false;
     }
     if ((kt_current == nullptr) != (vt_current == nullptr)) {
+        return false;
+    }
+    if (kv_rows_tail != nullptr && dst->src[11] != nullptr) {
         return false;
     }
     if (kt_current != nullptr &&
@@ -1200,6 +1208,14 @@ static bool ggml_cuda_flash_attn_ext_tail_pass_supported(int device, const ggml_
         return rd->ne[0] == body_map_offset &&
             ggml_cuda_flash_attn_ext_kvarn_supported(device, dst);
     }
+    if (kv_rows_tail != nullptr) {
+        ggml_tensor body = *dst;
+        for (int i = 5; i < GGML_MAX_SRC; ++i) {
+            body.src[i] = nullptr;
+        }
+        body.src[5] = const_cast<ggml_tensor *>(kv_rows_tail);
+        return ggml_cuda_get_best_fattn_kernel(device, &body) != BEST_FATTN_KERNEL_NONE;
+    }
     if (rd->ne[0] > body_map_offset) {
         const int64_t body_stride = rd->ne[0] - body_map_offset;
         ggml_tensor kb = *dst->src[1];
@@ -1226,8 +1242,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         dst->src[6] != nullptr && dst->src[7] != nullptr && dst->src[8] != nullptr && dst->src[9] != nullptr;
     const bool uses_kvarn = ggml_cuda_flash_attn_ext_kvarn_uses_views(dst);
     GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(dst));
-    if (uses_kvarn && (ggml_flash_attn_ext_has_bias(dst) || (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32))) {
-        GGML_ABORT("KVarN FlashAttention does not support indexed bias or row lists");
+    if (uses_kvarn && ggml_flash_attn_ext_has_bias(dst)) {
+        GGML_ABORT("KVarN FlashAttention does not support indexed bias");
     }
     const bool portable_kvarn_tail = uses_kvarn && has_exact_tail &&
         ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(ctx.device, dst);
@@ -1258,7 +1274,7 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         dst->src[6] != nullptr && dst->src[7] != nullptr && dst->src[8] != nullptr && dst->src[9] != nullptr;
     const bool uses_kvarn = ggml_cuda_flash_attn_ext_kvarn_uses_views(dst);
     if (!ggml_validate_flash_attn_ext_indexed_bias(dst) ||
-            (uses_kvarn && (ggml_flash_attn_ext_has_bias(dst) || (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32)))) {
+            (uses_kvarn && ggml_flash_attn_ext_has_bias(dst))) {
         return false;
     }
     const bool portable_kvarn_tail = uses_kvarn && has_exact_tail &&

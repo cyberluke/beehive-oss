@@ -8,7 +8,8 @@ void ggml_cuda_fattn_kvarn_init_descs(
         ggml_cuda_fattn_kvarn_desc * v_desc,
         int k_original_domain,
         int v_original_domain,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        int n_q_stream = 0);
 
 using ggml_cuda_fattn_kvarn_window_dequant_kernel_t = void (*)(
         const ggml_cuda_fattn_kvarn_desc *, const ggml_cuda_fattn_kvarn_desc *,

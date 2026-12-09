@@ -15,7 +15,8 @@ extern "C" {
 // Wukong Vec-LUT: 1-to-N Vector Lookup Engine for Piledriver (bdver2) & x86
 //
 // Adapts OpenBitSys/vlut.cpp (MIT) concepts for AMD Piledriver (16 KiB L1D,
-// 2 MiB L2, 128-bit XMM, XOP + FMA4 + FMA + F16C, zero AVX2) and x86-64:
+// 2 MiB L2, 128-bit XMM, XOP + FMA4 + FMA + F16C, zero AVX2) and x86-64 AVX2
+// (256-bit YMM, PSHUFB, VPSIGNW, FMA, F16C):
 //   - Lossless in-memory repacking from PTQ1_0, TQ1_0, TQ2_0, PQ2_0, Q2_0
 //   - Both direct consumption of existing c14x16/c27x16/c16x16 x16 weights
 //     and cache-optimal NC_ST=64 Vec-LUT layouts (C14/C27/C41/I4/C16)
@@ -100,6 +101,8 @@ void wukong_vlut_gemm(
     int64_t m_rows, int64_t n_rows,
     int64_t col_start, int64_t col_end,
     int tile_m, enum wukong_vlut_sign_mode sign_mode);
+
+const char * wukong_vlut_simd_mode(void);
 
 #ifdef __cplusplus
 }

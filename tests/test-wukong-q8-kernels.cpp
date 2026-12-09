@@ -19,9 +19,21 @@
 #include "../ggml/src/ggml-cpu/wukong-cpu.h"
 #include "../ggml/src/ggml-cpu/wukong-tmac.h"
 #include "../ggml/src/ggml-cpu/wukong-ternary.h"
+#include "../ggml/src/ggml-cpu/wukong-vlut.h"
 
 #undef NDEBUG
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -609,7 +621,7 @@ static int test_repack_odd_rows_get_rows_and_roundtrip() {
         for (size_t i = 0; i < f32.size(); ++i) f32[i] = 0.25f + std::cos((float) (i + 3) * 0.023f) * 1.5f;
         ggml_get_type_traits(wt)->from_float_ref(f32.data(), raw_w.data(), (int64_t) nc * K);
 
-        for (int run_nr : {1, 6}) {
+        for (int run_nr : {1, 6, 20}) {
             auto run_mm = [&](ggml_backend_buffer_type_t buft, std::vector<float> & out, bool & rep) {
                 struct ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
                 struct ggml_context * cw = ggml_init(ip), * cg = ggml_init(ip);
@@ -1709,7 +1721,7 @@ static int test_ternary_strategies_and_roundtrips() {
         ggml_backend_buffer_type_t repack_buft = ggml_backend_cpu_repack_buffer_type();
 
         const ggml_type types[5] = { GGML_TYPE_Q2_0, GGML_TYPE_PQ2_0, GGML_TYPE_TQ2_0, GGML_TYPE_PTQ1_0, GGML_TYPE_TQ1_0 };
-        const int ncs[5] = { 13, 17, 20, 32, 64 };
+        const int ncs[7] = { 13, 16, 17, 20, 32, 48, 64 };
         const int nrs[5] = { 1, 4, 5, 8, 9 };
 
         for (ggml_type tp : types) {
@@ -1748,7 +1760,7 @@ static int test_ternary_strategies_and_roundtrips() {
                         ggml_tensor * c_t = ggml_mul_mat(ctx, w_t, a_t);
 
                         const bool is_base3 = (tp == GGML_TYPE_PTQ1_0 || tp == GGML_TYPE_TQ1_0);
-                        const bool can_repack = want_repack && (nc % 4 == 0) &&
+                        const bool can_repack = want_repack && (ggml_cpu_has_ssse3() || ggml_cpu_has_xop()) && (nc % 4 == 0) &&
                             (std::strcmp(tmode, "auto") == 0 ||
                              std::strncmp(tmode, "c14", 3) == 0 ||
                              (is_base3 ? (std::strcmp(tmode, "a") != 0) : (std::strcmp(tmode, "b") != 0)));
@@ -1865,7 +1877,7 @@ static int test_supertile_roundtrip_and_parity() {
         { GGML_TYPE_Q6_K,   512, 45,  "a", "auto" },
     };
 
-    const int nrs[2] = { 1, 5 };
+    const int nrs[3] = { 1, 4, 5 };
     wt_set_env("BEEHIVE_DENSE_SUPERTILE", "1");
 
     for (const auto & tc : cases) {
@@ -2257,6 +2269,18 @@ static int test_workload_c14_c27_and_noise_aware_autotune() {
         wt_set_env("BEEHIVE_TERNARY_DUAL_MB", "0");
         wt_set_env("GGML_WUKONG_TERNARY", "auto");
         ggml_topology_reset_phys_policy_for_test();
+
+        const enum ggml_beehive_ternary_mode expected_base3_auto =
+            ggml_cpu_has_avx2() ? BEEHIVE_TERNARY_C14 :
+            (ggml_cpu_has_xop() ? BEEHIVE_TERNARY_C : BEEHIVE_TERNARY_B);
+        if (ggml_beehive_get_ternary_mode_for_type(GGML_TYPE_PTQ1_0) != expected_base3_auto ||
+            ggml_beehive_get_ternary_mode_for_type(GGML_TYPE_TQ1_0) != expected_base3_auto) {
+            std::fprintf(stderr, "  auto ternary mode mismatch: got=%d/%d expected=%d\n",
+                         (int) ggml_beehive_get_ternary_mode_for_type(GGML_TYPE_PTQ1_0),
+                         (int) ggml_beehive_get_ternary_mode_for_type(GGML_TYPE_TQ1_0),
+                         (int) expected_base3_auto);
+            ++failures;
+        }
         ggml_backend_free(cpu_backend);
     }
 
@@ -2351,14 +2375,313 @@ static int test_vlut_repack_mul_mat_parity() {
     }
     wt_set_env("BEEHIVE_VLUT", "auto");
     ggml_backend_free(cpu_backend);
-    std::printf("test_vlut_repack_mul_mat_parity: %s\n", failures == 0 ? "PASS" : "FAIL");
+    std::printf("test_vlut_repack_mul_mat_parity: %s\n", failures == 0 ? "PASS" : "FAILED");
     return failures;
+}
+
+static bool pin_to_arl_pcore(int * out_group, int * out_cpu, int * out_eff) {
+#ifdef _WIN32
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return false;
+    std::vector<uint8_t> buf(len);
+    auto * info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data();
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) return false;
+
+    int best_eff = -1;
+    GROUP_AFFINITY best_ga = {};
+    int best_cpu = 0;
+    size_t off = 0;
+    while (off < len) {
+        auto * cur = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf.data() + off);
+        if (cur->Relationship == RelationProcessorCore && cur->Processor.GroupCount > 0) {
+            const int eff = (int) cur->Processor.EfficiencyClass;
+            if (eff > best_eff) {
+                best_eff = eff;
+                best_ga = cur->Processor.GroupMask[0];
+                // isolate lowest set bit to pin to exactly ONE logical core
+                KAFFINITY low = best_ga.Mask & (~best_ga.Mask + 1);
+                best_ga.Mask = low;
+                int bit = 0;
+                while (((low >> bit) & 1ULL) == 0 && bit < 64) ++bit;
+                best_cpu = bit;
+            }
+        }
+        off += cur->Size;
+    }
+    if (best_eff < 0) return false;
+    GROUP_AFFINITY prev = {};
+    if (!SetThreadGroupAffinity(GetCurrentThread(), &best_ga, &prev)) return false;
+    if (out_group) *out_group = (int) best_ga.Group;
+    if (out_cpu)   *out_cpu   = best_cpu;
+    if (out_eff)   *out_eff   = best_eff;
+    return true;
+#else
+    if (out_group) *out_group = 0;
+    if (out_cpu)   *out_cpu   = 0;
+    if (out_eff)   *out_eff   = 0;
+    return false;
+#endif
+}
+
+template <typename Fn>
+static double bench_median_us(Fn && fn, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) fn();
+    std::vector<double> times;
+    times.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        const auto t1 = std::chrono::steady_clock::now();
+        times.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+static int bench_arl_pcore() {
+    int grp = 0, cpu = 0, eff = 0;
+    const bool pinned = pin_to_arl_pcore(&grp, &cpu, &eff);
+    const char * isa_tag =
+#if defined(__AVXVNNIINT8__)
+        "AVX-VNNI-INT8 (VPDPBSSD)";
+#elif defined(__AVXVNNI__)
+        "AVX-VNNI (VPDPBUSD)";
+#elif defined(__AVX2__)
+        "AVX2 (VPMADDUBSW)";
+#else
+        "128-bit (!AVX2)";
+#endif
+    std::printf("\n=== ARL Lion Cove P-Core Single-Thread Benchmark ===\n");
+    std::printf("ISA=%s | pinned=%d (group=%d cpu=%d effClass=%d)\n", isa_tag, (int) pinned, grp, cpu, eff);
+
+    const int K = 2048;
+    const int N = 2048;
+    const int M = 32;
+    const int warmup = 8;
+    const int iters  = 41;
+    std::mt19937 rng(424242);
+
+    std::vector<float> dst(std::max(1, M) * N, 0.0f);
+    volatile float sink = 0.0f;
+
+    auto report = [&](const char * name, int m_rows, double us) {
+        const double ops  = 2.0 * (double) m_rows * (double) N * (double) K;
+        const double gops = ops / (us * 1e3);
+        std::printf("  %-26s M=%-2d K=%d N=%d : %8.2f us  (%6.2f GOPS)\n", name, m_rows, K, N, us, gops);
+        std::fflush(stdout);
+    };
+
+    // 1. Q8_0 4x4 & 4x8
+    {
+        const int nb = K / QK8_0;
+        std::vector<block_q8_0x4> wx((size_t) (N / 4) * nb);
+        for (auto & b : wx) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        std::vector<block_q8_0> ay1(nb);
+        for (auto & b : ay1) {
+            b.d = ggml_fp32_to_fp16(0.03f);
+            for (int i = 0; i < QK8_0; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        std::vector<block_q8_0x4> ayM((size_t) (M / 4) * nb);
+        for (auto & b : ayM) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.03f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        report("Q8_0_4x4 GEMV", 1, bench_median_us([&]() { ggml_gemv_q8_0_4x4_q8_0(K, dst.data(), N, wx.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q8_0_4x4 GEMM", M, bench_median_us([&]() { ggml_gemm_q8_0_4x4_q8_0(K, dst.data(), N, wx.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+        report("Q8_0_4x8 GEMV", 1, bench_median_us([&]() { ggml_gemv_q8_0_4x8_q8_0(K, dst.data(), N, wx.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q8_0_4x8 GEMM", M, bench_median_us([&]() { ggml_gemm_q8_0_4x8_q8_0(K, dst.data(), N, wx.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+    }
+
+    // 2. Q4_K 8x8
+    {
+        const int nb = K / QK_K;
+        std::vector<block_q4_Kx8> wx((size_t) (N / 8) * nb);
+        for (auto & b : wx) {
+            for (int j = 0; j < 8; ++j) {
+                b.d[j]    = ggml_fp32_to_fp16(0.02f);
+                b.dmin[j] = ggml_fp32_to_fp16(0.01f);
+            }
+            for (size_t i = 0; i < sizeof(b.scales); ++i) b.scales[i] = (uint8_t) (rng() & 0xFFu);
+            for (size_t i = 0; i < sizeof(b.qs);     ++i) b.qs[i]     = (uint8_t) (rng() & 0xFFu);
+        }
+        std::vector<block_q8_K> ay1(nb);
+        for (auto & b : ay1) {
+            b.d = 0.03f;
+            for (int i = 0; i < QK_K; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+            for (int i = 0; i < QK_K / 16; ++i) b.bsums[i] = 10;
+        }
+        std::vector<block_q8_Kx4> ayM((size_t) (M / 4) * nb);
+        for (auto & b : ayM) {
+            for (int j = 0; j < 4; ++j) b.d[j] = 0.03f;
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+            for (int i = 0; i < QK_K / 4; ++i) b.bsums[i] = 10;
+        }
+        report("Q4_K_8x8 GEMV", 1, bench_median_us([&]() { ggml_gemv_q4_K_8x8_q8_K(K, dst.data(), N, wx.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q4_K_8x8 GEMM", M, bench_median_us([&]() { ggml_gemm_q4_K_8x8_q8_K(K, dst.data(), N, wx.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+    }
+
+    // 2b. Q4_0 8x8
+    {
+        const int nb = K / QK4_0;
+        std::vector<block_q4_0x8> wx((size_t) (N / 8) * nb);
+        for (auto & b : wx) {
+            for (int j = 0; j < 8; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (uint8_t) (rng() & 0xFFu);
+        }
+        std::vector<block_q8_0> ay1(nb);
+        for (auto & b : ay1) {
+            b.d = ggml_fp32_to_fp16(0.03f);
+            for (int i = 0; i < QK8_0; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        std::vector<block_q8_0x4> ayM((size_t) (M / 4) * nb);
+        for (auto & b : ayM) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.03f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        report("Q4_0_8x8 GEMV", 1, bench_median_us([&]() { ggml_gemv_q4_0_8x8_q8_0(K, dst.data(), N, wx.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q4_0_8x8 GEMM", M, bench_median_us([&]() { ggml_gemm_q4_0_8x8_q8_0(K, dst.data(), N, wx.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+    }
+
+    // 3. PQ2_0 (4x4, 4x8, 4x4_st8)
+    {
+        const int nb = K / QK_PQ2_0;
+        std::vector<block_pq2_0x4> wx4((size_t) (N / 4) * nb);
+        for (auto & b : wx4) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (uint8_t) (rng() & 0xFFu);
+        }
+        std::vector<block_pq2_0x8> wx8((size_t) (N / 4) * nb);
+        for (auto & b : wx8) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (uint8_t) (rng() & 0xFFu);
+        }
+        const int nb_q8 = K / QK8_0;
+        std::vector<block_q8_0> ay1(nb_q8);
+        for (auto & b : ay1) {
+            b.d = ggml_fp32_to_fp16(0.03f);
+            for (int i = 0; i < QK8_0; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        std::vector<block_q8_0x4> ayM((size_t) (M / 4) * nb_q8);
+        for (auto & b : ayM) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.03f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        report("PQ2_0_4x4 GEMV",     1, bench_median_us([&]() { ggml_gemv_pq2_0_4x4_q8_0(K, dst.data(), N, wx4.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("PQ2_0_4x4 GEMM",     M, bench_median_us([&]() { ggml_gemm_pq2_0_4x4_q8_0(K, dst.data(), N, wx4.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+        report("PQ2_0_4x8 GEMV",     1, bench_median_us([&]() { ggml_gemv_pq2_0_4x8_q8_0(K, dst.data(), N, wx8.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("PQ2_0_4x8 GEMM",     M, bench_median_us([&]() { ggml_gemm_pq2_0_4x8_q8_0(K, dst.data(), N, wx8.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+        report("PQ2_0_4x4_st8 GEMV", 1, bench_median_us([&]() { wukong_gemv_pq2_0_4x4_st8_q8_0(K, dst.data(), N, wx4.data(), ay1.data(), 1, N, 0); sink += dst[0]; }, warmup, iters));
+        report("PQ2_0_4x4_st8 GEMM", M, bench_median_us([&]() { wukong_gemm_pq2_0_4x4_st8_q8_0(K, dst.data(), N, wx4.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+    }
+
+    // 4. Q2_0 (4x4, 4x8, 4x4_st8)
+    {
+        const int nb = K / QK2_0;
+        std::vector<block_q2_0x4> wx4((size_t) (N / 4) * nb);
+        for (auto & b : wx4) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (uint8_t) (rng() & 0xFFu);
+        }
+        std::vector<block_q2_0x8> wx8((size_t) (N / 4) * nb);
+        for (auto & b : wx8) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (uint8_t) (rng() & 0xFFu);
+        }
+        const int nb_q8 = K / QK8_0;
+        std::vector<block_q8_0> ay1(nb_q8);
+        for (auto & b : ay1) {
+            b.d = ggml_fp32_to_fp16(0.03f);
+            for (int i = 0; i < QK8_0; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        std::vector<block_q8_0x4> ayM((size_t) (M / 4) * nb_q8);
+        for (auto & b : ayM) {
+            for (int j = 0; j < 4; ++j) b.d[j] = ggml_fp32_to_fp16(0.03f);
+            for (size_t i = 0; i < sizeof(b.qs); ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        report("Q2_0_4x4 GEMV",      1, bench_median_us([&]() { ggml_gemv_q2_0_4x4_q8_0(K, dst.data(), N, wx4.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q2_0_4x4 GEMM",      M, bench_median_us([&]() { ggml_gemm_q2_0_4x4_q8_0(K, dst.data(), N, wx4.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+        report("Q2_0_4x8 GEMV",      1, bench_median_us([&]() { ggml_gemv_q2_0_4x8_q8_0(K, dst.data(), N, wx8.data(), ay1.data(), 1, N); sink += dst[0]; }, warmup, iters));
+        report("Q2_0_4x8 GEMM",      M, bench_median_us([&]() { ggml_gemm_q2_0_4x8_q8_0(K, dst.data(), N, wx8.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+        report("Q2_0_4x4_st8 GEMV",  1, bench_median_us([&]() { wukong_gemv_q2_0_4x4_st8_q8_0(K, dst.data(), N, wx4.data(), ay1.data(), 1, N, 0); sink += dst[0]; }, warmup, iters));
+        report("Q2_0_4x4_st8 GEMM",  M, bench_median_us([&]() { wukong_gemm_q2_0_4x4_st8_q8_0(K, dst.data(), N, wx4.data(), ayM.data(), M, N); sink += dst[0]; }, warmup, iters));
+    }
+
+    // 5. PTQ1_0 C-14 x16_st4
+    {
+        const int nb = K / QK_PTQ1_0;
+        const int nb_q8 = K / QK8_0;
+        std::vector<block_ptq1_0_c14x16> wx((size_t) (N / 16) * nb);
+        std::memset(wx.data(), 0, wx.size() * sizeof(block_ptq1_0_c14x16));
+        for (auto & b : wx) {
+            for (int j = 0; j < 16; ++j) b.d[j] = ggml_fp32_to_fp16(0.02f);
+            for (int o = 0; o < 5; ++o) {
+                for (int p = 0; p < 4; ++p) for (int r = 0; r < 16; ++r) b.octs[o].nib[p][r] = 0x55u;
+                for (int r = 0; r < 16; ++r) b.octs[o].sgn[r] = (uint8_t) (rng() & 0xFFu);
+            }
+            for (int p = 0; p < 2; ++p) for (int r = 0; r < 16; ++r) b.tail4.nib[p][r] = 0x55u;
+        }
+        std::vector<block_q8_0> ayM((size_t) M * nb_q8);
+        for (auto & b : ayM) {
+            b.d = ggml_fp32_to_fp16(0.03f);
+            for (int i = 0; i < QK8_0; ++i) b.qs[i] = (int8_t) ((int) (rng() % 251) - 125);
+        }
+        const size_t lut_stride = (size_t) nb * 44;
+        std::vector<wukong_c14_triplet_lut> luts((size_t) M * lut_stride);
+        for (int m = 0; m < M; ++m) {
+            wukong_c14_build_lut_q8_0(&ayM[(size_t) m * nb_q8], nb_q8, &luts[(size_t) m * lut_stride]);
+        }
+        report("PTQ1_0_C14_x16_st4 GEMV", 1, bench_median_us([&]() {
+            wukong_c14_build_lut_q8_0(ayM.data(), nb_q8, luts.data());
+            wukong_c14_psignw_gemv_ptq1_0_x16_st4(K, dst.data(), wx.data(), ayM.data(), luts.data(), N, 0);
+            sink += dst[0];
+        }, warmup, iters));
+        report("PTQ1_0_C14_x16_st4 GEMM", M, bench_median_us([&]() {
+            for (int m = 0; m < M; ++m) wukong_c14_build_lut_q8_0(&ayM[(size_t) m * nb_q8], nb_q8, &luts[(size_t) m * lut_stride]);
+            wukong_c14_psignw_gemm_ptq1_0_x16_st4(K, dst.data(), N, wx.data(), ayM.data(), nb_q8, luts.data(), lut_stride, M, N);
+            sink += dst[0];
+        }, warmup, iters));
+    }
+
+    // 6. Vec-LUT PQ2_0 C16_TILED (B=4 and B=8)
+    {
+        const size_t raw_bytes = (size_t) N * (K / QK_PQ2_0) * sizeof(block_pq2_0);
+        std::vector<uint8_t> raw_w(raw_bytes, 0x55);
+        const size_t packed_sz = wukong_vlut_packed_size(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, N, K);
+        std::vector<uint8_t> vx(packed_sz);
+        wukong_vlut_pack(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, raw_w.data(), raw_bytes, vx.data(), packed_sz, N, K);
+        std::vector<float> act_f32((size_t) 8 * K, 0.1f);
+        std::vector<uint8_t> act4(wukong_vlut_act_size(WUKONG_VLUT_ACT_Q8_0, 4, K, 4));
+        std::vector<uint8_t> act8(wukong_vlut_act_size(WUKONG_VLUT_ACT_Q8_0, 8, K, 8));
+        wukong_vlut_quantize_act(WUKONG_VLUT_ACT_Q8_0, act_f32.data(), K, act4.data(), 4, K, 4, 0, 1);
+        wukong_vlut_quantize_act(WUKONG_VLUT_ACT_Q8_0, act_f32.data(), K, act8.data(), 8, K, 8, 0, 1);
+        report("VLUT_PQ2_C16_TILED B=4", 4, bench_median_us([&]() {
+            wukong_vlut_gemm(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, WUKONG_VLUT_ACT_Q8_0, K, dst.data(), N, vx.data(), act4.data(), 4, N, 0, N, 4, WUKONG_VLUT_SIGN_AUTO);
+            sink += dst[0];
+        }, warmup, iters));
+        report("VLUT_PQ2_C16_TILED B=8", 8, bench_median_us([&]() {
+            wukong_vlut_gemm(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, WUKONG_VLUT_ACT_Q8_0, K, dst.data(), N, vx.data(), act8.data(), 8, N, 0, N, 8, WUKONG_VLUT_SIGN_AUTO);
+            sink += dst[0];
+        }, warmup, iters));
+    }
+
+    (void) sink;
+    return 0;
 }
 
  } // namespace
 
-int main(void) {
+int main(int argc, char ** argv) {
     ggml_cpu_init(); // initialize the FP16 lookup tables used by GGML_CPU_FP16_TO_FP32
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-arl") == 0) {
+            return bench_arl_pcore();
+        }
+    }
 
     std::printf("Wukong Q8_0 CPU_REPACK kernel tests\n");
 

@@ -34,6 +34,7 @@
 // ============================================================================
 // Pure 128-bit SIMD Primitives (SSE2/SSE4.1/AVX1/F16C/FMA3/FMA4 ONLY)
 // Zero AVX2 / BMI2 / AVX-512 / VNNI instructions!
+// + 256-bit AVX2 + FMA3 + F16C path when __AVX2__ is active.
 // MSVC x64 defines _M_AMD64 / _M_X64 without __SSE2__.
 // ============================================================================
 
@@ -41,6 +42,18 @@
 #    define WUKONG_LOUVER_SSE2 1
 #else
 #    define WUKONG_LOUVER_SSE2 0
+#endif
+
+#if WUKONG_LOUVER_X86 && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#    define WUKONG_LOUVER_AVX2 1
+#else
+#    define WUKONG_LOUVER_AVX2 0
+#endif
+
+#if WUKONG_LOUVER_AVX2
+#    define WL_ALIGN 32
+#else
+#    define WL_ALIGN 16
 #endif
 
 static inline float wl_fp16_to_fp32(ggml_fp16_t h) {
@@ -93,8 +106,48 @@ static inline __m128 wl_load_fp16x4(const ggml_fp16_t * p) {
 }
 #endif // WUKONG_LOUVER_SSE2
 
+#if WUKONG_LOUVER_AVX2
+static inline float wl_hsum_ps_256(__m256 v) {
+    const __m128 lo  = _mm256_castps256_ps128(v);
+    const __m128 hi  = _mm256_extractf128_ps(v, 1);
+    return wl_hsum_ps(_mm_add_ps(lo, hi));
+}
+
+static inline __m256 wl_load_fp16x8(const ggml_fp16_t * p) {
+#if defined(__F16C__) || defined(_MSC_VER)
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) p));
+#else
+    return _mm256_set_ps(
+        GGML_FP16_TO_FP32(p[7]), GGML_FP16_TO_FP32(p[6]),
+        GGML_FP16_TO_FP32(p[5]), GGML_FP16_TO_FP32(p[4]),
+        GGML_FP16_TO_FP32(p[3]), GGML_FP16_TO_FP32(p[2]),
+        GGML_FP16_TO_FP32(p[1]), GGML_FP16_TO_FP32(p[0]));
+#endif
+}
+#endif // WUKONG_LOUVER_AVX2
+
 float wukong_louver_dot_f32(const float * a, const float * b, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 31 < dim; d += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d),      _mm256_loadu_ps(b + d),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8),  _mm256_loadu_ps(b + d + 8),  acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 16), _mm256_loadu_ps(b + d + 16), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 24), _mm256_loadu_ps(b + d + 24), acc3);
+    }
+    for (; d + 7 < dim; d += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), acc0);
+    }
+    float sum = wl_hsum_ps_256(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
+    for (; d < dim; ++d) {
+        sum += a[d] * b[d];
+    }
+    return sum;
+#elif WUKONG_LOUVER_SSE2
     __m128 acc0 = _mm_setzero_ps();
     __m128 acc1 = _mm_setzero_ps();
     int d = 0;
@@ -124,7 +177,16 @@ float wukong_louver_norm2_f32(const float * a, int dim) {
 }
 
 void wukong_louver_abs_f32(float * dst, const float * src, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    int d = 0;
+    for (; d + 7 < dim; d += 8) {
+        _mm256_storeu_ps(dst + d, _mm256_and_ps(_mm256_loadu_ps(src + d), sign_mask));
+    }
+    for (; d < dim; ++d) {
+        dst[d] = std::fabs(src[d]);
+    }
+#elif WUKONG_LOUVER_SSE2
     const __m128 sign_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
     int d = 0;
     for (; d + 3 < dim; d += 4) {
@@ -140,14 +202,35 @@ void wukong_louver_abs_f32(float * dst, const float * src, int dim) {
 #endif
 }
 
-// Compute both <q, m> and <|q|, h> in a single pass over D elements (128-bit XMM).
+// Compute both <q, m> and <|q|, h> in a single pass over D elements.
 static inline float wl_box_bound_f32(
         const float * q,
         const float * q_abs,
         const float * mid,
         const float * half,
         int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    __m256 acc_m0 = _mm256_setzero_ps();
+    __m256 acc_m1 = _mm256_setzero_ps();
+    __m256 acc_h0 = _mm256_setzero_ps();
+    __m256 acc_h1 = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 15 < dim; d += 16) {
+        acc_m0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d),          _mm256_loadu_ps(mid + d),      acc_m0);
+        acc_h0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_abs + d),      _mm256_loadu_ps(half + d),     acc_h0);
+        acc_m1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8),      _mm256_loadu_ps(mid + d + 8),  acc_m1);
+        acc_h1 = _mm256_fmadd_ps(_mm256_loadu_ps(q_abs + d + 8),  _mm256_loadu_ps(half + d + 8), acc_h1);
+    }
+    for (; d + 7 < dim; d += 8) {
+        acc_m0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d),     _mm256_loadu_ps(mid + d),  acc_m0);
+        acc_h0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_abs + d), _mm256_loadu_ps(half + d), acc_h0);
+    }
+    float sum = wl_hsum_ps_256(_mm256_add_ps(_mm256_add_ps(acc_m0, acc_m1), _mm256_add_ps(acc_h0, acc_h1)));
+    for (; d < dim; ++d) {
+        sum += q[d] * mid[d] + q_abs[d] * half[d];
+    }
+    return sum;
+#elif WUKONG_LOUVER_SSE2
     __m128 acc0 = _mm_setzero_ps();
     __m128 acc1 = _mm_setzero_ps();
     int d = 0;
@@ -184,9 +267,29 @@ static inline float wl_box_bound_f32(
 #endif
 }
 
-// Compute dot(a, b) for F16 keys in pure 128-bit XMM
+// Compute dot(a, b) for F16 keys
 static inline float wl_dot_f32_f16(const float * q, const ggml_fp16_t * k, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 31 < dim; d += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d),      wl_load_fp16x8(k + d),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8),  wl_load_fp16x8(k + d + 8),  acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 16), wl_load_fp16x8(k + d + 16), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 24), wl_load_fp16x8(k + d + 24), acc3);
+    }
+    for (; d + 7 < dim; d += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), wl_load_fp16x8(k + d), acc0);
+    }
+    float sum = wl_hsum_ps_256(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
+    for (; d < dim; ++d) {
+        sum += q[d] * wl_fp16_to_fp32(k[d]);
+    }
+    return sum;
+#elif WUKONG_LOUVER_SSE2
     __m128 acc0 = _mm_setzero_ps();
     __m128 acc1 = _mm_setzero_ps();
     int d = 0;
@@ -212,7 +315,20 @@ static inline float wl_dot_f32_f16(const float * q, const ggml_fp16_t * k, int d
 }
 
 static inline void wl_accum_v_f32(float * acc, const float * v, float w, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    const __m256 vw = _mm256_set1_ps(w);
+    int d = 0;
+    for (; d + 15 < dim; d += 16) {
+        _mm256_storeu_ps(acc + d,     _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d),     _mm256_loadu_ps(acc + d)));
+        _mm256_storeu_ps(acc + d + 8, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d + 8), _mm256_loadu_ps(acc + d + 8)));
+    }
+    for (; d + 7 < dim; d += 8) {
+        _mm256_storeu_ps(acc + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d), _mm256_loadu_ps(acc + d)));
+    }
+    for (; d < dim; ++d) {
+        acc[d] += w * v[d];
+    }
+#elif WUKONG_LOUVER_SSE2
     const __m128 vw = _mm_set1_ps(w);
     int d = 0;
     for (; d + 7 < dim; d += 8) {
@@ -233,7 +349,20 @@ static inline void wl_accum_v_f32(float * acc, const float * v, float w, int dim
 }
 
 static inline void wl_accum_v_f16(float * acc, const ggml_fp16_t * v, float w, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    const __m256 vw = _mm256_set1_ps(w);
+    int d = 0;
+    for (; d + 15 < dim; d += 16) {
+        _mm256_storeu_ps(acc + d,     _mm256_fmadd_ps(vw, wl_load_fp16x8(v + d),     _mm256_loadu_ps(acc + d)));
+        _mm256_storeu_ps(acc + d + 8, _mm256_fmadd_ps(vw, wl_load_fp16x8(v + d + 8), _mm256_loadu_ps(acc + d + 8)));
+    }
+    for (; d + 7 < dim; d += 8) {
+        _mm256_storeu_ps(acc + d, _mm256_fmadd_ps(vw, wl_load_fp16x8(v + d), _mm256_loadu_ps(acc + d)));
+    }
+    for (; d < dim; ++d) {
+        acc[d] += w * wl_fp16_to_fp32(v[d]);
+    }
+#elif WUKONG_LOUVER_SSE2
     const __m128 vw = _mm_set1_ps(w);
     int d = 0;
     for (; d + 7 < dim; d += 8) {
@@ -254,7 +383,20 @@ static inline void wl_accum_v_f16(float * acc, const ggml_fp16_t * v, float w, i
 }
 
 static inline void wl_rescale_acc_f32(float * acc, float scale, int dim) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    const __m256 vs = _mm256_set1_ps(scale);
+    int d = 0;
+    for (; d + 15 < dim; d += 16) {
+        _mm256_storeu_ps(acc + d,     _mm256_mul_ps(_mm256_loadu_ps(acc + d),     vs));
+        _mm256_storeu_ps(acc + d + 8, _mm256_mul_ps(_mm256_loadu_ps(acc + d + 8), vs));
+    }
+    for (; d + 7 < dim; d += 8) {
+        _mm256_storeu_ps(acc + d, _mm256_mul_ps(_mm256_loadu_ps(acc + d), vs));
+    }
+    for (; d < dim; ++d) {
+        acc[d] *= scale;
+    }
+#elif WUKONG_LOUVER_SSE2
     const __m128 vs = _mm_set1_ps(scale);
     int d = 0;
     for (; d + 7 < dim; d += 8) {
@@ -275,18 +417,63 @@ static inline void wl_rescale_acc_f32(float * acc, float scale, int dim) {
 }
 
 // ============================================================================
-// Pure 128-bit Hadamard Transform (D = 64, 128, 256, 512)
+// Hadamard Transform (D = 64, 128, 256, 512)
 // Matches llama_kvarn_hadamard_* / kvarn_cpu_hadamard_head orthogonally.
 // ============================================================================
 
 void wukong_louver_hadamard_f32(float * dst, const float * src, int head_dim) {
     GGML_ASSERT(head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512);
-    alignas(16) float buf[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float buf[WUKONG_LOUVER_MAX_DIM];
     if (src != buf) {
         std::memcpy(buf, src, size_t(head_dim) * sizeof(float));
     }
 
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    const __m256 sign1 = _mm256_set_ps(-1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f);
+    const __m256 sign2 = _mm256_set_ps(-1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f);
+    const __m256 sign4 = _mm256_set_ps(-1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+
+    // Stage 1 (stride 1), Stage 2 (stride 2), Stage 3 (stride 4) in 256-bit YMM registers
+    for (int i = 0; i < head_dim; i += 8) {
+        __m256 v = _mm256_load_ps(buf + i);
+        // Stride 1 butterfly
+        const __m256 even1 = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0));
+        const __m256 odd1  = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+        v = _mm256_fmadd_ps(odd1, sign1, even1);
+        // Stride 2 butterfly
+        const __m256 lo2 = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+        const __m256 hi2 = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+        v = _mm256_fmadd_ps(hi2, sign2, lo2);
+        // Stride 4 butterfly (cross 128-bit lanes)
+        const __m256 lo4 = _mm256_permute2f128_ps(v, v, 0x00);
+        const __m256 hi4 = _mm256_permute2f128_ps(v, v, 0x11);
+        v = _mm256_fmadd_ps(hi4, sign4, lo4);
+        _mm256_store_ps(buf + i, v);
+    }
+
+    const float inv_sqrt_d = 1.0f / std::sqrt(float(head_dim));
+    const __m256 vs = _mm256_set1_ps(inv_sqrt_d);
+    for (int stride = 8; stride < head_dim; stride <<= 1) {
+        const int step = stride << 1;
+        if (step == head_dim) {
+            for (int k = 0; k < stride; k += 8) {
+                const __m256 a = _mm256_load_ps(buf + k);
+                const __m256 b = _mm256_load_ps(buf + stride + k);
+                _mm256_storeu_ps(dst + k,          _mm256_mul_ps(_mm256_add_ps(a, b), vs));
+                _mm256_storeu_ps(dst + stride + k, _mm256_mul_ps(_mm256_sub_ps(a, b), vs));
+            }
+        } else {
+            for (int base = 0; base < head_dim; base += step) {
+                for (int k = 0; k < stride; k += 8) {
+                    const __m256 a = _mm256_load_ps(buf + base + k);
+                    const __m256 b = _mm256_load_ps(buf + base + stride + k);
+                    _mm256_store_ps(buf + base + k,          _mm256_add_ps(a, b));
+                    _mm256_store_ps(buf + base + stride + k, _mm256_sub_ps(a, b));
+                }
+            }
+        }
+    }
+#elif WUKONG_LOUVER_SSE2
     // Stage 1 (stride 1) and Stage 2 (stride 2) inside 128-bit XMM registers
     for (int i = 0; i < head_dim; i += 4) {
         __m128 v = _mm_load_ps(buf + i);
@@ -362,7 +549,19 @@ static void wl_dequant_q8_0_row(const void * src, float * dst, int dim) {
     for (int b = 0; b < nb; ++b) {
         const float d = wl_fp16_to_fp32(blocks[b].d);
         const int8_t * qs = blocks[b].qs;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        const __m256 vd = _mm256_set1_ps(d);
+        const __m128i q01 = _mm_loadu_si128((const __m128i *) (qs));
+        const __m128i q23 = _mm_loadu_si128((const __m128i *) (qs + 16));
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q01));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q01, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q23));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q23, 8)));
+        _mm256_storeu_ps(dst + b * 32 + 0,  _mm256_mul_ps(f0, vd));
+        _mm256_storeu_ps(dst + b * 32 + 8,  _mm256_mul_ps(f1, vd));
+        _mm256_storeu_ps(dst + b * 32 + 16, _mm256_mul_ps(f2, vd));
+        _mm256_storeu_ps(dst + b * 32 + 24, _mm256_mul_ps(f3, vd));
+#elif WUKONG_LOUVER_SSE2
         const __m128 vd = _mm_set1_ps(d);
         for (int i = 0; i < 32; i += 8) {
             // Pure SSE2 signed 8->32 bit expansion (no SSE4.1 required if absent)
@@ -386,7 +585,26 @@ static void wl_dequant_q8_0_row(const void * src, float * dst, int dim) {
 static float wl_dot_f32_q8_0(const float * q, const void * k_q8, int dim) {
     const wl_block_q8_0 * blocks = (const wl_block_q8_0 *) k_q8;
     const int nb = dim / 32;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    __m256 total = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const float d = wl_fp16_to_fp32(blocks[b].d);
+        const int8_t * qs = blocks[b].qs;
+        const float * qb = q + b * 32;
+        const __m128i q01 = _mm_loadu_si128((const __m128i *) (qs));
+        const __m128i q23 = _mm_loadu_si128((const __m128i *) (qs + 16));
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q01));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q01, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q23));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q23, 8)));
+        __m256 bsum0 = _mm256_mul_ps(_mm256_loadu_ps(qb + 0),  f0);
+        __m256 bsum1 = _mm256_mul_ps(_mm256_loadu_ps(qb + 8),  f1);
+        bsum0 = _mm256_fmadd_ps(_mm256_loadu_ps(qb + 16), f2, bsum0);
+        bsum1 = _mm256_fmadd_ps(_mm256_loadu_ps(qb + 24), f3, bsum1);
+        total = _mm256_fmadd_ps(_mm256_add_ps(bsum0, bsum1), _mm256_set1_ps(d), total);
+    }
+    return wl_hsum_ps_256(total);
+#elif WUKONG_LOUVER_SSE2
     __m128 total = _mm_setzero_ps();
     for (int b = 0; b < nb; ++b) {
         const float d = wl_fp16_to_fp32(blocks[b].d);
@@ -426,7 +644,19 @@ static void wl_accum_v_q8_0(float * acc, const void * v_q8, float w, int dim) {
     for (int b = 0; b < nb; ++b) {
         const float wd = w * wl_fp16_to_fp32(blocks[b].d);
         const int8_t * qs = blocks[b].qs;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        const __m256 vwd = _mm256_set1_ps(wd);
+        const __m128i q01 = _mm_loadu_si128((const __m128i *) (qs));
+        const __m128i q23 = _mm_loadu_si128((const __m128i *) (qs + 16));
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q01));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q01, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q23));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q23, 8)));
+        _mm256_storeu_ps(acc + b * 32 + 0,  _mm256_fmadd_ps(f0, vwd, _mm256_loadu_ps(acc + b * 32 + 0)));
+        _mm256_storeu_ps(acc + b * 32 + 8,  _mm256_fmadd_ps(f1, vwd, _mm256_loadu_ps(acc + b * 32 + 8)));
+        _mm256_storeu_ps(acc + b * 32 + 16, _mm256_fmadd_ps(f2, vwd, _mm256_loadu_ps(acc + b * 32 + 16)));
+        _mm256_storeu_ps(acc + b * 32 + 24, _mm256_fmadd_ps(f3, vwd, _mm256_loadu_ps(acc + b * 32 + 24)));
+#elif WUKONG_LOUVER_SSE2
         const __m128 vwd = _mm_set1_ps(wd);
         for (int i = 0; i < 32; i += 8) {
             const __m128i raw8  = _mm_loadl_epi64((const __m128i *) (qs + i));
@@ -452,7 +682,22 @@ static void wl_dequant_q4_0_row(const void * src, float * dst, int dim) {
     for (int b = 0; b < nb; ++b) {
         const float d = wl_fp16_to_fp32(blocks[b].d);
         const uint8_t * qs = blocks[b].qs;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        const __m256 vd    = _mm256_set1_ps(d);
+        const __m128i mask = _mm_set1_epi8(0x0F);
+        const __m128i bias = _mm_set1_epi8(8);
+        const __m128i raw  = _mm_loadu_si128((const __m128i *) qs);
+        const __m128i lo_s = _mm_sub_epi8(_mm_and_si128(raw, mask), bias);
+        const __m128i hi_s = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), bias);
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_s, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_s, 8)));
+        _mm256_storeu_ps(dst + b * 32 + 0,  _mm256_mul_ps(f0, vd));
+        _mm256_storeu_ps(dst + b * 32 + 8,  _mm256_mul_ps(f1, vd));
+        _mm256_storeu_ps(dst + b * 32 + 16, _mm256_mul_ps(f2, vd));
+        _mm256_storeu_ps(dst + b * 32 + 24, _mm256_mul_ps(f3, vd));
+#elif WUKONG_LOUVER_SSE2
         const __m128 vd    = _mm_set1_ps(d);
         const __m128i mask = _mm_set1_epi32(0x0F);
         const __m128i bias = _mm_set1_epi32(-8);
@@ -480,7 +725,29 @@ static void wl_dequant_q4_0_row(const void * src, float * dst, int dim) {
 static float wl_dot_f32_q4_0(const float * q, const void * k_q4, int dim) {
     const wl_block_q4_0 * blocks = (const wl_block_q4_0 *) k_q4;
     const int nb = dim / 32;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+    __m256 total = _mm256_setzero_ps();
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i bias = _mm_set1_epi8(8);
+    for (int b = 0; b < nb; ++b) {
+        const float d = wl_fp16_to_fp32(blocks[b].d);
+        const uint8_t * qs = blocks[b].qs;
+        const float * qb = q + b * 32;
+        const __m128i raw  = _mm_loadu_si128((const __m128i *) qs);
+        const __m128i lo_s = _mm_sub_epi8(_mm_and_si128(raw, mask), bias);
+        const __m128i hi_s = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), bias);
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_s, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_s, 8)));
+        __m256 bsum0 = _mm256_mul_ps(_mm256_loadu_ps(qb + 0),  f0);
+        __m256 bsum1 = _mm256_mul_ps(_mm256_loadu_ps(qb + 8),  f1);
+        bsum0 = _mm256_fmadd_ps(_mm256_loadu_ps(qb + 16), f2, bsum0);
+        bsum1 = _mm256_fmadd_ps(_mm256_loadu_ps(qb + 24), f3, bsum1);
+        total = _mm256_fmadd_ps(_mm256_add_ps(bsum0, bsum1), _mm256_set1_ps(d), total);
+    }
+    return wl_hsum_ps_256(total);
+#elif WUKONG_LOUVER_SSE2
     __m128 total = _mm_setzero_ps();
     const __m128i mask = _mm_set1_epi32(0x0F);
     const __m128i bias = _mm_set1_epi32(-8);
@@ -523,7 +790,22 @@ static void wl_accum_v_q4_0(float * acc, const void * v_q4, float w, int dim) {
     for (int b = 0; b < nb; ++b) {
         const float wd = w * wl_fp16_to_fp32(blocks[b].d);
         const uint8_t * qs = blocks[b].qs;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        const __m256 vwd   = _mm256_set1_ps(wd);
+        const __m128i mask = _mm_set1_epi8(0x0F);
+        const __m128i bias = _mm_set1_epi8(8);
+        const __m128i raw  = _mm_loadu_si128((const __m128i *) qs);
+        const __m128i lo_s = _mm_sub_epi8(_mm_and_si128(raw, mask), bias);
+        const __m128i hi_s = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), bias);
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_s, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_s, 8)));
+        _mm256_storeu_ps(acc + b * 32 + 0,  _mm256_fmadd_ps(f0, vwd, _mm256_loadu_ps(acc + b * 32 + 0)));
+        _mm256_storeu_ps(acc + b * 32 + 8,  _mm256_fmadd_ps(f1, vwd, _mm256_loadu_ps(acc + b * 32 + 8)));
+        _mm256_storeu_ps(acc + b * 32 + 16, _mm256_fmadd_ps(f2, vwd, _mm256_loadu_ps(acc + b * 32 + 16)));
+        _mm256_storeu_ps(acc + b * 32 + 24, _mm256_fmadd_ps(f3, vwd, _mm256_loadu_ps(acc + b * 32 + 24)));
+#elif WUKONG_LOUVER_SSE2
         const __m128 vwd = _mm_set1_ps(wd);
         const __m128i mask = _mm_set1_epi32(0x0F);
         const __m128i bias = _mm_set1_epi32(-8);
@@ -640,7 +922,43 @@ static void wl_kvarn_dot_k_slice_8(
         o[t] = wl_fp16_to_fp32(others[tok_base + t]);
     }
     if (bits == 4 && count == 8 && (tok_base & 1) == 0) {
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        float sum_qz = 0.0f;
+        const __m128i mask4 = _mm_set1_epi8(0x0F);
+        int d = 0;
+        for (; d + 1 < record_dim; d += 2) {
+            const float qs0 = q_slice[d]     * wl_fp16_to_fp32(scales[d]);
+            const float qs1 = q_slice[d + 1] * wl_fp16_to_fp32(scales[d + 1]);
+            sum_qz += q_slice[d]     * wl_fp16_to_fp32(zps[d]) +
+                      q_slice[d + 1] * wl_fp16_to_fp32(zps[d + 1]);
+            const uint32_t packed0 = *(const uint32_t *) (record + size_t(d)     * 64 + (tok_base >> 1));
+            const uint32_t packed1 = *(const uint32_t *) (record + size_t(d + 1) * 64 + (tok_base >> 1));
+            const __m128i p0 = _mm_cvtsi32_si128(int(packed0));
+            const __m128i p1 = _mm_cvtsi32_si128(int(packed1));
+            const __m128i b0 = _mm_unpacklo_epi8(_mm_and_si128(p0, mask4), _mm_and_si128(_mm_srli_epi16(p0, 4), mask4));
+            const __m128i b1 = _mm_unpacklo_epi8(_mm_and_si128(p1, mask4), _mm_and_si128(_mm_srli_epi16(p1, 4), mask4));
+            const __m256 qf0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
+            const __m256 qf1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
+            acc0 = _mm256_fmadd_ps(qf0, _mm256_set1_ps(qs0), acc0);
+            acc1 = _mm256_fmadd_ps(qf1, _mm256_set1_ps(qs1), acc1);
+        }
+        for (; d < record_dim; ++d) {
+            const float qs = q_slice[d] * wl_fp16_to_fp32(scales[d]);
+            sum_qz += q_slice[d] * wl_fp16_to_fp32(zps[d]);
+            const uint32_t packed = *(const uint32_t *) (record + size_t(d) * 64 + (tok_base >> 1));
+            const __m128i p = _mm_cvtsi32_si128(int(packed));
+            const __m128i b = _mm_unpacklo_epi8(_mm_and_si128(p, mask4), _mm_and_si128(_mm_srli_epi16(p, 4), mask4));
+            const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+            acc0 = _mm256_fmadd_ps(qf, _mm256_set1_ps(qs), acc0);
+        }
+        const __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_set1_ps(sum_qz));
+        const __m256 vo  = _mm256_loadu_ps(o);
+        const __m256 cur = _mm256_loadu_ps(out_scores);
+        _mm256_storeu_ps(out_scores, _mm256_fmadd_ps(acc, vo, cur));
+        return;
+#elif WUKONG_LOUVER_SSE2
         __m128 acc_lo = _mm_setzero_ps();
         __m128 acc_hi = _mm_setzero_ps();
         for (int d = 0; d < record_dim; ++d) {
@@ -697,7 +1015,43 @@ static void wl_kvarn_accum_v_slice(
 
     if (bits == 4) {
         const uint8_t * p = record + (size_t(tok_in_grp) * record_dim) / 2;
-#if WUKONG_LOUVER_SSE2
+#if WUKONG_LOUVER_AVX2
+        const __m256 vwsc  = _mm256_set1_ps(wsc);
+        const __m256 vwzp  = _mm256_set1_ps(wzp);
+        const __m128i mask4 = _mm_set1_epi8(0x0F);
+        int d = 0;
+        for (; d + 15 < record_dim; d += 16) {
+            const __m128i packed = _mm_loadl_epi64((const __m128i *) (p + (d >> 1)));
+            const __m128i q_even = _mm_and_si128(packed, mask4);
+            const __m128i q_odd  = _mm_and_si128(_mm_srli_epi16(packed, 4), mask4);
+            const __m128i qb01   = _mm_unpacklo_epi8(q_even, q_odd);
+            const __m256 qf0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qb01));
+            const __m256 qf1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(qb01, 8)));
+            const __m256 o0  = wl_load_fp16x8(others + d);
+            const __m256 o1  = wl_load_fp16x8(others + d + 8);
+            const __m256 v0  = _mm256_fmadd_ps(qf0, vwsc, vwzp);
+            const __m256 v1  = _mm256_fmadd_ps(qf1, vwsc, vwzp);
+            _mm256_storeu_ps(acc_slice + d,     _mm256_fmadd_ps(v0, o0, _mm256_loadu_ps(acc_slice + d)));
+            _mm256_storeu_ps(acc_slice + d + 8, _mm256_fmadd_ps(v1, o1, _mm256_loadu_ps(acc_slice + d + 8)));
+        }
+        for (; d + 7 < record_dim; d += 8) {
+            const uint32_t packed = *(const uint32_t *) (p + (d >> 1));
+            const __m128i p32    = _mm_cvtsi32_si128(int(packed));
+            const __m128i q_even = _mm_and_si128(p32, mask4);
+            const __m128i q_odd  = _mm_and_si128(_mm_srli_epi16(p32, 4), mask4);
+            const __m128i qb     = _mm_unpacklo_epi8(q_even, q_odd);
+            const __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qb));
+            const __m256 vo = wl_load_fp16x8(others + d);
+            const __m256 v0 = _mm256_fmadd_ps(qf, vwsc, vwzp);
+            _mm256_storeu_ps(acc_slice + d, _mm256_fmadd_ps(v0, vo, _mm256_loadu_ps(acc_slice + d)));
+        }
+        for (; d < record_dim; ++d) {
+            const float o = wl_fp16_to_fp32(others[d]);
+            const uint8_t qv = wl_kvarn_unpack_bit(record, size_t(tok_in_grp) * record_dim + d, bits);
+            acc_slice[d] += (float(qv) * wsc + wzp) * o;
+        }
+        return;
+#elif WUKONG_LOUVER_SSE2
         const __m128 vwsc = _mm_set1_ps(wsc);
         const __m128 vwzp = _mm_set1_ps(wzp);
         const __m128i mask = _mm_set1_epi32(0x0F);
@@ -729,10 +1083,24 @@ static void wl_kvarn_accum_v_slice(
 
 float wukong_louver_quant_eps_f16(const ggml_fp16_t * k_f16, int dim) {
     float norm_sq = 0.0f;
+#if WUKONG_LOUVER_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 7 < dim; d += 8) {
+        const __m256 v = wl_load_fp16x8(k_f16 + d);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    norm_sq = wl_hsum_ps_256(acc);
+    for (; d < dim; ++d) {
+        const float v = wl_fp16_to_fp32(k_f16[d]);
+        norm_sq += v * v;
+    }
+#else
     for (int d = 0; d < dim; ++d) {
         const float v = wl_fp16_to_fp32(k_f16[d]);
         norm_sq += v * v;
     }
+#endif
     // Half-ulp of IEEE FP16 (10 mantissa bits) = 2^-11 ~= 4.8828e-4
     return 5.5e-4f * std::sqrt(norm_sq) + 1e-5f;
 }
@@ -811,10 +1179,17 @@ void wukong_louver_aligned_f32::resize_zero(size_t count) {
         offset = 0;
         return;
     }
+#if WUKONG_LOUVER_AVX2
+    storage.assign(count + 8, 0.0f);
+    const uintptr_t addr = uintptr_t(storage.data());
+    const uintptr_t mis  = addr & 31u;
+    offset = mis == 0 ? 0 : (32u - mis) / sizeof(float);
+#else
     storage.assign(count + 4, 0.0f);
     const uintptr_t addr = uintptr_t(storage.data());
     const uintptr_t mis  = addr & 15u;
     offset = mis == 0 ? 0 : (16u - mis) / sizeof(float);
+#endif
 }
 
 void wukong_louver_aligned_f32::clear() {
@@ -927,8 +1302,8 @@ static void wl_summarize_leaf_from_f32(
         return;
     }
 
-    alignas(16) float bmin[WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float bmax[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float bmin[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float bmax[WUKONG_LOUVER_MAX_DIM];
     uint32_t live = 0;
     int32_t min_p = std::numeric_limits<int32_t>::max();
     int32_t max_p = std::numeric_limits<int32_t>::min();
@@ -940,6 +1315,26 @@ static void wl_summarize_leaf_from_f32(
             continue;
         }
         const float * k = keys_f32 + size_t(tid) * dim;
+#if WUKONG_LOUVER_AVX2
+        if (live == 0) {
+            std::memcpy(bmin, k, size_t(dim) * sizeof(float));
+            std::memcpy(bmax, k, size_t(dim) * sizeof(float));
+            std::memcpy(cent, k, size_t(dim) * sizeof(float));
+        } else {
+            uint32_t d = 0;
+            for (; d + 7 < dim; d += 8) {
+                const __m256 vk = _mm256_loadu_ps(k + d);
+                _mm256_store_ps(bmin + d, _mm256_min_ps(_mm256_load_ps(bmin + d), vk));
+                _mm256_store_ps(bmax + d, _mm256_max_ps(_mm256_load_ps(bmax + d), vk));
+                _mm256_storeu_ps(cent + d, _mm256_add_ps(_mm256_loadu_ps(cent + d), vk));
+            }
+            for (; d < dim; ++d) {
+                bmin[d] = std::min(bmin[d], k[d]);
+                bmax[d] = std::max(bmax[d], k[d]);
+                cent[d] += k[d];
+            }
+        }
+#else
         if (live == 0) {
             std::memcpy(bmin, k, size_t(dim) * sizeof(float));
             std::memcpy(bmax, k, size_t(dim) * sizeof(float));
@@ -952,6 +1347,7 @@ static void wl_summarize_leaf_from_f32(
         for (uint32_t d = 0; d < dim; ++d) {
             cent[d] += k[d];
         }
+#endif
         if (tid < hd.token_pos.size()) {
             min_p = std::min(min_p, hd.token_pos[tid]);
             max_p = std::max(max_p, hd.token_pos[tid]);
@@ -974,9 +1370,22 @@ static void wl_summarize_leaf_from_f32(
     }
 
     const float inv_live = 1.0f / float(live);
+#if WUKONG_LOUVER_AVX2
+    {
+        const __m256 vinv = _mm256_set1_ps(inv_live);
+        uint32_t d = 0;
+        for (; d + 7 < dim; d += 8) {
+            _mm256_storeu_ps(cent + d, _mm256_mul_ps(_mm256_loadu_ps(cent + d), vinv));
+        }
+        for (; d < dim; ++d) {
+            cent[d] *= inv_live;
+        }
+    }
+#else
     for (uint32_t d = 0; d < dim; ++d) {
         cent[d] *= inv_live;
     }
+#endif
 
     float max_r2 = 0.0f;
     float max_k2 = 0.0f;
@@ -995,11 +1404,30 @@ static void wl_summarize_leaf_from_f32(
             const uint32_t d0 = sb * sub_dim;
             const uint32_t d1 = (sb + 1u == WUKONG_LOUVER_N_SUB) ? dim : (d0 + sub_dim);
             float sd2 = 0.0f, sk2 = 0.0f;
+#if WUKONG_LOUVER_AVX2
+            __m256 vd2 = _mm256_setzero_ps();
+            __m256 vk2 = _mm256_setzero_ps();
+            uint32_t d = d0;
+            for (; d + 7 < d1; d += 8) {
+                const __m256 vk = _mm256_loadu_ps(k + d);
+                const __m256 df = _mm256_sub_ps(vk, _mm256_loadu_ps(cent + d));
+                vd2 = _mm256_fmadd_ps(df, df, vd2);
+                vk2 = _mm256_fmadd_ps(vk, vk, vk2);
+            }
+            sd2 = wl_hsum_ps_256(vd2);
+            sk2 = wl_hsum_ps_256(vk2);
+            for (; d < d1; ++d) {
+                const float diff = k[d] - cent[d];
+                sd2 += diff * diff;
+                sk2 += k[d] * k[d];
+            }
+#else
             for (uint32_t d = d0; d < d1; ++d) {
                 const float diff = k[d] - cent[d];
                 sd2 += diff * diff;
                 sk2 += k[d] * k[d];
             }
+#endif
             max_sub_r2[sb] = std::max(max_sub_r2[sb], sd2);
             max_sub_k2[sb] = std::max(max_sub_k2[sb], sk2);
             dist2 += sd2;
@@ -1023,6 +1451,30 @@ static void wl_summarize_leaf_from_f32(
     hd.leaf_dirty[c]   = 0;
 
     if (store_box) {
+#if WUKONG_LOUVER_AVX2
+        const __m256 vhalf_s = _mm256_set1_ps(0.5f);
+        const __m256 vh_mul  = _mm256_set1_ps(1.0f + 1e-5f);
+        const __m256 vma_mul = _mm256_set1_ps(2e-5f);
+        const __m256 veps    = _mm256_set1_ps(1e-6f);
+        const __m256 vsign   = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+        uint32_t d = 0;
+        for (; d + 7 < dim; d += 8) {
+            const __m256 vlo = _mm256_load_ps(bmin + d);
+            const __m256 vhi = _mm256_load_ps(bmax + d);
+            const __m256 vm  = _mm256_mul_ps(_mm256_add_ps(vlo, vhi), vhalf_s);
+            const __m256 vh  = _mm256_mul_ps(_mm256_sub_ps(vhi, vlo), vhalf_s);
+            const __m256 vma = _mm256_max_ps(_mm256_and_ps(vlo, vsign), _mm256_and_ps(vhi, vsign));
+            _mm256_storeu_ps(mid  + d, vm);
+            _mm256_storeu_ps(half + d, _mm256_fmadd_ps(vh, vh_mul, _mm256_fmadd_ps(vma, vma_mul, veps)));
+        }
+        for (; d < dim; ++d) {
+            const float m = 0.5f * (bmin[d] + bmax[d]);
+            const float h = 0.5f * (bmax[d] - bmin[d]);
+            const float max_abs = std::max(std::fabs(bmin[d]), std::fabs(bmax[d]));
+            mid[d]  = m;
+            half[d] = h * (1.0f + 1e-5f) + 2e-5f * max_abs + 1e-6f;
+        }
+#else
         for (uint32_t d = 0; d < dim; ++d) {
             const float m = 0.5f * (bmin[d] + bmax[d]);
             const float h = 0.5f * (bmax[d] - bmin[d]);
@@ -1030,6 +1482,7 @@ static void wl_summarize_leaf_from_f32(
             mid[d]  = m;
             half[d] = h * (1.0f + 1e-5f) + 2e-5f * max_abs + 1e-6f;
         }
+#endif
     }
 }
 
@@ -1055,8 +1508,8 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
     hd.super_valid.assign(hd.n_super, 0);
     hd.super_dirty.assign(hd.n_super, 0);
 
-    alignas(16) float bmin[WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float bmax[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float bmin[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float bmax[WUKONG_LOUVER_MAX_DIM];
 
     for (uint32_t s = 0; s < hd.n_super; ++s) {
         const uint32_t c_begin = s * fanout;
@@ -1073,6 +1526,46 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
                 continue;
             }
             const float * lc = hd.leaf_centroids.data() + size_t(c) * dim;
+#if WUKONG_LOUVER_AVX2
+            {
+                const __m256 vcnt = _mm256_set1_ps(float(cnt));
+                uint32_t d = 0;
+                for (; d + 7 < dim; d += 8) {
+                    _mm256_storeu_ps(scent + d, _mm256_fmadd_ps(_mm256_loadu_ps(lc + d), vcnt, _mm256_loadu_ps(scent + d)));
+                }
+                for (; d < dim; ++d) {
+                    scent[d] += lc[d] * float(cnt);
+                }
+            }
+            if (has_box) {
+                const float * lm = hd.leaf_box_mid.data()  + size_t(c) * dim;
+                const float * lh = hd.leaf_box_half.data() + size_t(c) * dim;
+                uint32_t d = 0;
+                if (valid_c == 0) {
+                    for (; d + 7 < dim; d += 8) {
+                        const __m256 vlm = _mm256_loadu_ps(lm + d);
+                        const __m256 vlh = _mm256_loadu_ps(lh + d);
+                        _mm256_store_ps(bmin + d, _mm256_sub_ps(vlm, vlh));
+                        _mm256_store_ps(bmax + d, _mm256_add_ps(vlm, vlh));
+                    }
+                    for (; d < dim; ++d) {
+                        bmin[d] = lm[d] - lh[d];
+                        bmax[d] = lm[d] + lh[d];
+                    }
+                } else {
+                    for (; d + 7 < dim; d += 8) {
+                        const __m256 vlm = _mm256_loadu_ps(lm + d);
+                        const __m256 vlh = _mm256_loadu_ps(lh + d);
+                        _mm256_store_ps(bmin + d, _mm256_min_ps(_mm256_load_ps(bmin + d), _mm256_sub_ps(vlm, vlh)));
+                        _mm256_store_ps(bmax + d, _mm256_max_ps(_mm256_load_ps(bmax + d), _mm256_add_ps(vlm, vlh)));
+                    }
+                    for (; d < dim; ++d) {
+                        bmin[d] = std::min(bmin[d], lm[d] - lh[d]);
+                        bmax[d] = std::max(bmax[d], lm[d] + lh[d]);
+                    }
+                }
+            }
+#else
             for (uint32_t d = 0; d < dim; ++d) {
                 scent[d] += lc[d] * float(cnt);
             }
@@ -1091,6 +1584,7 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
                     }
                 }
             }
+#endif
             max_eps = std::max(max_eps, hd.leaf_eps_q[c]);
             total_tok += cnt;
             ++valid_c;
@@ -1104,9 +1598,22 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
         }
 
         const float inv_tok = 1.0f / float(total_tok);
+#if WUKONG_LOUVER_AVX2
+        {
+            const __m256 vinv = _mm256_set1_ps(inv_tok);
+            uint32_t d = 0;
+            for (; d + 7 < dim; d += 8) {
+                _mm256_storeu_ps(scent + d, _mm256_mul_ps(_mm256_loadu_ps(scent + d), vinv));
+            }
+            for (; d < dim; ++d) {
+                scent[d] *= inv_tok;
+            }
+        }
+#else
         for (uint32_t d = 0; d < dim; ++d) {
             scent[d] *= inv_tok;
         }
+#endif
 
         // Triangle inequality enclosing ball over child balls (full & 4-subspace)
         float r_sup = 0.0f;
@@ -1123,10 +1630,24 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
                 const uint32_t d0 = sb * sub_dim;
                 const uint32_t d1 = (sb + 1u == WUKONG_LOUVER_N_SUB) ? dim : (d0 + sub_dim);
                 float sd2 = 0.0f;
+#if WUKONG_LOUVER_AVX2
+                __m256 vd2 = _mm256_setzero_ps();
+                uint32_t d = d0;
+                for (; d + 7 < d1; d += 8) {
+                    const __m256 df = _mm256_sub_ps(_mm256_loadu_ps(lc + d), _mm256_loadu_ps(scent + d));
+                    vd2 = _mm256_fmadd_ps(df, df, vd2);
+                }
+                sd2 = wl_hsum_ps_256(vd2);
+                for (; d < d1; ++d) {
+                    const float diff = lc[d] - scent[d];
+                    sd2 += diff * diff;
+                }
+#else
                 for (uint32_t d = d0; d < d1; ++d) {
                     const float diff = lc[d] - scent[d];
                     sd2 += diff * diff;
                 }
+#endif
                 r_sub_sup[sb] = std::max(r_sub_sup[sb], std::sqrt(sd2) + lsr[sb]);
                 dist2 += sd2;
             }
@@ -1142,6 +1663,30 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
         if (has_box) {
             float * smid  = hd.super_box_mid.data()  + size_t(s) * dim;
             float * shalf = hd.super_box_half.data() + size_t(s) * dim;
+#if WUKONG_LOUVER_AVX2
+            const __m256 vhalf_s = _mm256_set1_ps(0.5f);
+            const __m256 vh_mul  = _mm256_set1_ps(1.0f + 1e-5f);
+            const __m256 vma_mul = _mm256_set1_ps(2e-5f);
+            const __m256 veps    = _mm256_set1_ps(1e-6f);
+            const __m256 vsign   = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+            uint32_t d = 0;
+            for (; d + 7 < dim; d += 8) {
+                const __m256 vlo = _mm256_load_ps(bmin + d);
+                const __m256 vhi = _mm256_load_ps(bmax + d);
+                const __m256 vm  = _mm256_mul_ps(_mm256_add_ps(vlo, vhi), vhalf_s);
+                const __m256 vh  = _mm256_mul_ps(_mm256_sub_ps(vhi, vlo), vhalf_s);
+                const __m256 vma = _mm256_max_ps(_mm256_and_ps(vlo, vsign), _mm256_and_ps(vhi, vsign));
+                _mm256_storeu_ps(smid  + d, vm);
+                _mm256_storeu_ps(shalf + d, _mm256_fmadd_ps(vh, vh_mul, _mm256_fmadd_ps(vma, vma_mul, veps)));
+            }
+            for (; d < dim; ++d) {
+                const float m = 0.5f * (bmin[d] + bmax[d]);
+                const float h = 0.5f * (bmax[d] - bmin[d]);
+                const float max_abs = std::max(std::fabs(bmin[d]), std::fabs(bmax[d]));
+                smid[d]  = m;
+                shalf[d] = h * (1.0f + 1e-5f) + 2e-5f * max_abs + 1e-6f;
+            }
+#else
             for (uint32_t d = 0; d < dim; ++d) {
                 const float m = 0.5f * (bmin[d] + bmax[d]);
                 const float h = 0.5f * (bmax[d] - bmin[d]);
@@ -1149,6 +1694,7 @@ void wukong_louver_rebuild_super(wukong_louver_index & index, uint32_t kv_head) 
                 smid[d]  = m;
                 shalf[d] = h * (1.0f + 1e-5f) + 2e-5f * max_abs + 1e-6f;
             }
+#endif
         }
     }
 }
@@ -1228,9 +1774,19 @@ void wukong_louver_build_head_f16(
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const ggml_fp16_t * src = keys + size_t(t) * dim;
         float * dst = deq.data() + size_t(t) * dim;
+#if WUKONG_LOUVER_AVX2
+        uint32_t d = 0;
+        for (; d + 7 < dim; d += 8) {
+            _mm256_storeu_ps(dst + d, wl_load_fp16x8(src + d));
+        }
+        for (; d < dim; ++d) {
+            dst[d] = wl_fp16_to_fp32(src[d]);
+        }
+#else
         for (uint32_t d = 0; d < dim; ++d) {
             dst[d] = wl_fp16_to_fp32(src[d]);
         }
+#endif
         if (exact_f32_keys) {
             const float * ex = exact_f32_keys + size_t(t) * dim;
             double e2 = 0.0;
@@ -1463,8 +2019,8 @@ void wukong_louver_append_head_f32(
             // Temporarily summarize relative to local_off
             float * cent = hd.leaf_centroids.data() + size_t(c) * dim;
             std::memset(cent, 0, size_t(dim) * sizeof(float));
-            alignas(16) float bmin[WUKONG_LOUVER_MAX_DIM];
-            alignas(16) float bmax[WUKONG_LOUVER_MAX_DIM];
+            alignas(WL_ALIGN) float bmin[WUKONG_LOUVER_MAX_DIM];
+            alignas(WL_ALIGN) float bmax[WUKONG_LOUVER_MAX_DIM];
             int32_t min_p = std::numeric_limits<int32_t>::max();
             int32_t max_p = std::numeric_limits<int32_t>::min();
             float max_eps = 0.0f;
@@ -1541,7 +2097,7 @@ void wukong_louver_append_head_f32(
         } else {
             // Merge new tokens into an existing partial boundary cluster via triangle inequality + AABB union!
             float * old_cent = hd.leaf_centroids.data() + size_t(c) * dim;
-            alignas(16) float merged_cent[WUKONG_LOUVER_MAX_DIM];
+            alignas(WL_ALIGN) float merged_cent[WUKONG_LOUVER_MAX_DIM];
             const float tot = float(prev_cnt + add_cnt);
             for (uint32_t d = 0; d < dim; ++d) {
                 merged_cent[d] = old_cent[d] * float(prev_cnt);
@@ -1894,10 +2450,14 @@ static inline bool wl_cluster_passes(
         const float dot_c = wukong_louver_dot_f32(q, cent, int(cfg.head_dim));
         float u_ball = dot_c + q_norm * radius + eps_term;
         if (q_sub_norms && sub_radii) {
+#if WUKONG_LOUVER_AVX2 || WUKONG_LOUVER_SSE2
+            const float sub_r_dot = wl_hsum_ps(_mm_mul_ps(_mm_loadu_ps(q_sub_norms), _mm_loadu_ps(sub_radii)));
+#else
             float sub_r_dot = 0.0f;
             for (uint32_t sb = 0; sb < WUKONG_LOUVER_N_SUB; ++sb) {
                 sub_r_dot += q_sub_norms[sb] * sub_radii[sb];
             }
+#endif
             u_ball = std::min(u_ball, dot_c + sub_r_dot + eps_term);
         }
         if (u_ball < tau) {
@@ -2005,7 +2565,7 @@ void wukong_louver_search_candidates(
         return;
     }
 
-    alignas(16) float q_abs[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_abs[WUKONG_LOUVER_MAX_DIM];
     wukong_louver_abs_f32(q_abs, q, int(dim));
     const float q_norm = wukong_louver_norm2_f32(q, int(dim));
     float q_sub_norms[WUKONG_LOUVER_N_SUB];
@@ -2080,17 +2640,36 @@ void wukong_louver_search_candidates(
 struct wl_online_softmax_state {
     float m = -std::numeric_limits<float>::infinity();
     float l = 0.0f;
-    alignas(16) float acc[WUKONG_LOUVER_MAX_DIM] = {};
+    alignas(WL_ALIGN) float acc[WUKONG_LOUVER_MAX_DIM] = {};
 
     inline void update_f32(float logit, const float * v, int dim) {
         if (logit > m) {
             const float rescale = std::isfinite(m) ? std::exp(m - logit) : 0.0f;
+#if WUKONG_LOUVER_AVX2
+            if (rescale != 0.0f) {
+                const __m256 vres = _mm256_set1_ps(rescale);
+                int d = 0;
+                for (; d + 15 < dim; d += 16) {
+                    _mm256_store_ps(acc + d,     _mm256_fmadd_ps(_mm256_load_ps(acc + d),     vres, _mm256_loadu_ps(v + d)));
+                    _mm256_store_ps(acc + d + 8, _mm256_fmadd_ps(_mm256_load_ps(acc + d + 8), vres, _mm256_loadu_ps(v + d + 8)));
+                }
+                for (; d + 7 < dim; d += 8) {
+                    _mm256_store_ps(acc + d, _mm256_fmadd_ps(_mm256_load_ps(acc + d), vres, _mm256_loadu_ps(v + d)));
+                }
+                for (; d < dim; ++d) {
+                    acc[d] = acc[d] * rescale + v[d];
+                }
+            } else {
+                std::memcpy(acc, v, size_t(dim) * sizeof(float));
+            }
+#else
             if (rescale != 0.0f) {
                 wl_rescale_acc_f32(acc, rescale, dim);
             }
+            wl_accum_v_f32(acc, v, 1.0f, dim);
+#endif
             l = l * rescale + 1.0f;
             m = logit;
-            wl_accum_v_f32(acc, v, 1.0f, dim);
         } else {
             const float w = std::exp(logit - m);
             l += w;
@@ -2101,12 +2680,41 @@ struct wl_online_softmax_state {
     inline void update_f16(float logit, const ggml_fp16_t * v, int dim) {
         if (logit > m) {
             const float rescale = std::isfinite(m) ? std::exp(m - logit) : 0.0f;
+#if WUKONG_LOUVER_AVX2
+            if (rescale != 0.0f) {
+                const __m256 vres = _mm256_set1_ps(rescale);
+                int d = 0;
+                for (; d + 15 < dim; d += 16) {
+                    _mm256_store_ps(acc + d,     _mm256_fmadd_ps(_mm256_load_ps(acc + d),     vres, wl_load_fp16x8(v + d)));
+                    _mm256_store_ps(acc + d + 8, _mm256_fmadd_ps(_mm256_load_ps(acc + d + 8), vres, wl_load_fp16x8(v + d + 8)));
+                }
+                for (; d + 7 < dim; d += 8) {
+                    _mm256_store_ps(acc + d, _mm256_fmadd_ps(_mm256_load_ps(acc + d), vres, wl_load_fp16x8(v + d)));
+                }
+                for (; d < dim; ++d) {
+                    acc[d] = acc[d] * rescale + wl_fp16_to_fp32(v[d]);
+                }
+            } else {
+                int d = 0;
+                for (; d + 15 < dim; d += 16) {
+                    _mm256_store_ps(acc + d,     wl_load_fp16x8(v + d));
+                    _mm256_store_ps(acc + d + 8, wl_load_fp16x8(v + d + 8));
+                }
+                for (; d + 7 < dim; d += 8) {
+                    _mm256_store_ps(acc + d, wl_load_fp16x8(v + d));
+                }
+                for (; d < dim; ++d) {
+                    acc[d] = wl_fp16_to_fp32(v[d]);
+                }
+            }
+#else
             if (rescale != 0.0f) {
                 wl_rescale_acc_f32(acc, rescale, dim);
             }
+            wl_accum_v_f16(acc, v, 1.0f, dim);
+#endif
             l = l * rescale + 1.0f;
             m = logit;
-            wl_accum_v_f16(acc, v, 1.0f, dim);
         } else {
             const float w = std::exp(logit - m);
             l += w;
@@ -2149,9 +2757,24 @@ struct wl_online_softmax_state {
     inline void finalize(float * out, int dim) const {
         if (l > 0.0f) {
             const float inv_l = 1.0f / l;
+#if WUKONG_LOUVER_AVX2
+            const __m256 vinv = _mm256_set1_ps(inv_l);
+            int d = 0;
+            for (; d + 15 < dim; d += 16) {
+                _mm256_storeu_ps(out + d,     _mm256_mul_ps(_mm256_load_ps(acc + d),     vinv));
+                _mm256_storeu_ps(out + d + 8, _mm256_mul_ps(_mm256_load_ps(acc + d + 8), vinv));
+            }
+            for (; d + 7 < dim; d += 8) {
+                _mm256_storeu_ps(out + d, _mm256_mul_ps(_mm256_load_ps(acc + d), vinv));
+            }
+            for (; d < dim; ++d) {
+                out[d] = acc[d] * inv_l;
+            }
+#else
             for (int d = 0; d < dim; ++d) {
                 out[d] = acc[d] * inv_l;
             }
+#endif
         } else {
             std::memset(out, 0, size_t(dim) * sizeof(float));
         }
@@ -2263,7 +2886,7 @@ static void wl_attend_generic(
         return;
     }
 
-    alignas(16) float q_abs[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_abs[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
     float q_norm[WUKONG_LOUVER_MAX_GQA];
     float q_sub_norms[WUKONG_LOUVER_MAX_GQA][WUKONG_LOUVER_N_SUB];
     float tau[WUKONG_LOUVER_MAX_GQA];
@@ -2570,8 +3193,8 @@ void wukong_louver_attend_kvarn(
         return;
     }
 
-    alignas(16) float q_rot[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float q_abs[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_rot[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_abs[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
     float q_norm[WUKONG_LOUVER_MAX_GQA];
     float q_sub_norms[WUKONG_LOUVER_MAX_GQA][WUKONG_LOUVER_N_SUB];
     float tau[WUKONG_LOUVER_MAX_GQA];
@@ -2778,7 +3401,7 @@ void wukong_louver_attend_kvarn(
     }
 
     for (uint32_t h = 0; h < gqa; ++h) {
-        alignas(16) float out_rot[WUKONG_LOUVER_MAX_DIM];
+        alignas(WL_ALIGN) float out_rot[WUKONG_LOUVER_MAX_DIM];
         sm[h].finalize(out_rot, dim);
         wukong_louver_hadamard_f32(out_unrot + size_t(h) * dim, out_rot, dim);
     }
@@ -2878,7 +3501,7 @@ void wukong_louver_dense_attend_kvarn(
         const ggml_fp16_t * v_tail_f16_rot,
         uint32_t n_tail_tokens,
         float * out_unrot) {
-    alignas(16) float q_rot[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_rot[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
     for (uint32_t h = 0; h < gqa; ++h) {
         wukong_louver_hadamard_f32(q_rot + size_t(h) * head_dim, q_unrot + size_t(h) * head_dim, head_dim);
     }
@@ -2939,7 +3562,7 @@ void wukong_louver_dense_attend_kvarn(
     }
 
     for (uint32_t h = 0; h < gqa; ++h) {
-        alignas(16) float out_rot[WUKONG_LOUVER_MAX_DIM];
+        alignas(WL_ALIGN) float out_rot[WUKONG_LOUVER_MAX_DIM];
         sm[h].finalize(out_rot, head_dim);
         wukong_louver_hadamard_f32(out_unrot + size_t(h) * head_dim, out_rot, head_dim);
     }
@@ -3068,9 +3691,9 @@ wukong_louver_eval_metrics wukong_louver_audit_errors(
     }
     m.prune_attn_mass_kept = total_w > 0.0 ? (kept_w / total_w) : 1.0;
 
-    alignas(16) float out_sparse_q[WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float out_dense_q[WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float out_dense_t[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float out_sparse_q[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float out_dense_q[WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float out_dense_t[WUKONG_LOUVER_MAX_DIM];
     sm_sparse_q.finalize(out_sparse_q, int(dim));
     sm_dense_q.finalize(out_dense_q, int(dim));
     if (keys_true_f32 && values_true_f32) {
@@ -3457,8 +4080,8 @@ bool wukong_louver_ops_try_attend_f16(const struct ggml_compute_params * params,
     }
 
     const uint8_t * act_mask = entry->active_mask.empty() ? nullptr : entry->active_mask.data();
-    alignas(16) float q_local[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
-    alignas(16) float out_local[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float q_local[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
+    alignas(WL_ALIGN) float out_local[WUKONG_LOUVER_MAX_GQA * WUKONG_LOUVER_MAX_DIM];
 
     for (uint32_t kh = uint32_t(params->ith); kh < uint32_t(n_head_kv); kh += uint32_t(params->nth)) {
         for (uint32_t h = 0; h < gqa; ++h) {

@@ -1519,7 +1519,10 @@ struct llama_model::impl {
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
     buft_list_t cpu_buft_list;
+    buft_list_t cpu_buft_list_canonical;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
+    std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list_canonical;
+    bool has_gpu_offload_dev = false;
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -2029,6 +2032,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    pimpl->has_gpu_offload_dev = std::any_of(devices.begin(), devices.end(), [](const llama_device & d) {
+        if (d.dev == nullptr) {
+            return false;
+        }
+        const auto type = ggml_backend_dev_type(d.dev);
+        return type != GGML_BACKEND_DEVICE_TYPE_CPU && type != GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    });
+
     // CPU_REPACK copies eligible weights into a derived buffer. Keeping the
     // source mmap resident doubles the model's RSS (observed +447 MiB on
     // Qwen3-0.6B Q8_0). Use an explicit read path only when this model has a
@@ -2049,6 +2060,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 const std::string & name = kv.first;
                 if (name.find("token_embd") != std::string::npos || name == "output.weight") {
+                    continue;
+                }
+                if (pimpl->has_gpu_offload_dev && t->ne[2] > 1 && name.find("_exps.") != std::string::npos) {
                     continue;
                 }
                 has_repack_candidate = true;
@@ -2091,11 +2105,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list_canonical = params.use_extra_bufts
+        ? make_cpu_buft_list(devices, /*use_extra_bufts=*/ false, params.no_host)
+        : pimpl->cpu_buft_list;
     for (const auto & dev : devices) {
-        buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+        buft_list_t gpu_only = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+
+        buft_list_t buft_list = gpu_only;
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
+
+        buft_list_t buft_list_canonical = std::move(gpu_only);
+        buft_list_canonical.insert(buft_list_canonical.end(), pimpl->cpu_buft_list_canonical.begin(), pimpl->cpu_buft_list_canonical.end());
+        pimpl->gpu_buft_list_canonical.emplace(dev.dev, std::move(buft_list_canonical));
     }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -2850,13 +2873,44 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // Host-resident rank-3 MoE expert tensors (MUL_MAT_ID) can be sliced and uploaded
+    // directly into GPU buffers by llama_moe_cache or llama_context::sched_copy_experts.
+    // Keep them out of CPU_REPACK / CPU extra buffer types whenever GPU offload devices
+    // are attached so host storage stays in canonical GGUF layout.
+    bool require_canonical_host = false;
+    if (pimpl->has_gpu_offload_dev &&
+        ne.size() >= 3 &&
+        tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0) {
+        try {
+            require_canonical_host = (llm_tensor_info_for(tn.tensor).op == GGML_OP_MUL_MAT_ID);
+        } catch (const std::out_of_range &) {
+            require_canonical_host = false;
+        }
+    }
+
+    const buft_list_t * buft_list_cpu = require_canonical_host
+        ? &pimpl->cpu_buft_list_canonical
+        : &pimpl->cpu_buft_list;
+    const buft_list_t * buft_list_output = pimpl->dev_output.buft_list;
+    if (require_canonical_host && buft_list_output != nullptr) {
+        buft_list_output = buft_list_output == &pimpl->cpu_buft_list
+            ? &pimpl->cpu_buft_list_canonical
+            : &pimpl->gpu_buft_list_canonical.at(pimpl->dev_output.dev);
+    }
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
-        buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        const auto & layer_dev = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid) : pimpl->dev_output;
+        if (require_canonical_host && layer_dev.buft_list != nullptr) {
+            buft_list_layer = layer_dev.buft_list == &pimpl->cpu_buft_list
+                ? &pimpl->cpu_buft_list_canonical
+                : &pimpl->gpu_buft_list_canonical.at(layer_dev.dev);
+        } else {
+            buft_list_layer = layer_dev.buft_list;
+        }
     }
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, buft_list_cpu, pimpl->dev_input.buft_list, buft_list_output, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2890,7 +2944,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
         ggml_tensor * s = ml.create_tensor(
-            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            hparams, buft_list_cpu, pimpl->dev_input.buft_list, buft_list_output, buft_list_layer,
             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {

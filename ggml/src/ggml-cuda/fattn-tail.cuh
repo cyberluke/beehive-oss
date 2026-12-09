@@ -493,10 +493,12 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     const ggml_tensor * mt = dst->src[7];
     const ggml_tensor * qo = dst->src[8];
     const ggml_tensor * rd = dst->src[9];
-    const ggml_tensor * kt_current = dst->src[10];
-    const ggml_tensor * vt_current = dst->src[11];
+    const ggml_tensor * kv_rows_tail = dst->src[10] && dst->src[10]->type == GGML_TYPE_I32 ? dst->src[10] : nullptr;
+    const ggml_tensor * kt_current = kv_rows_tail ? nullptr : dst->src[10];
+    const ggml_tensor * vt_current = kv_rows_tail ? nullptr : dst->src[11];
     GGML_ASSERT(q && kb && vb && mb && kt && vt && mt && qo && rd);
     GGML_ASSERT((kt_current == nullptr) == (vt_current == nullptr));
+    GGML_ASSERT(kv_rows_tail == nullptr || dst->src[11] == nullptr);
     if (kt_current) {
         GGML_ASSERT(kt_current->type == kt->type && vt_current->type == vt->type);
         GGML_ASSERT(kt_current->ne[0] == kt->ne[0] && kt_current->ne[2] == kt->ne[2] && kt_current->ne[3] == 1);
@@ -534,7 +536,7 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     const int n_head_k = int(kt->ne[2]);
     const int n_head_v = int(vt->ne[2]);
     const int body_map_offset = 6 + tail_stride;
-    const bool body_packed = rd->ne[0] > body_map_offset;
+    const bool body_packed = !kv_rows_tail && rd->ne[0] > body_map_offset;
     const int desc_stride = int(rd->ne[0]);
     const int body_stride = body_packed ? desc_stride - body_map_offset : 0;
     const int configured_history_slots = ggml_get_op_params_i32(
@@ -723,6 +725,9 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     }
     for (int i = 5; i < GGML_MAX_SRC; ++i) {
         body_pass.src[i] = nullptr;
+    }
+    if (kv_rows_tail != nullptr) {
+        body_pass.src[5] = const_cast<ggml_tensor *>(kv_rows_tail);
     }
     body_pass.src[8] = &body_meta;
     body_pass.view_src = nullptr;

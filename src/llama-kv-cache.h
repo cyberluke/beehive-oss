@@ -19,6 +19,15 @@ struct llama_context;
 // llama_kv_cache
 //
 
+struct llama_kv_resident_scope {
+    uint32_t prev;
+    bool prev_forced;
+    explicit llama_kv_resident_scope(uint32_t kv_resident, bool force_override = false);
+    ~llama_kv_resident_scope();
+    static uint32_t current();
+    static bool is_forced();
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -309,6 +318,28 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
+    // QSA-aware tiered KV residency (VRAM slot pool + authoritative host backing)
+    bool is_kv_tiered(int32_t il) const;
+    uint32_t get_kv_resident_tokens() const { return kv_resident_tokens; }
+    ggml_tensor * resolve_kv_tier_write(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * resolve_kv_tier_writeback(
+            ggml_context * ctx, ggml_tensor * k_idxs, ggml_tensor * slot_k_idxs,
+            ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
+    ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il) const;
+    bool can_kv_tier_prefill_stage(int32_t il, int64_t n_tokens, const ggml_tensor * k_cur, const ggml_tensor * v_cur) const;
+    ggml_tensor * cpy_k_kv_tier_stage(ggml_context * ctx, ggml_tensor * k_cur, int32_t il) const;
+    ggml_tensor * cpy_v_kv_tier_stage(ggml_context * ctx, ggml_tensor * v_cur, int32_t il) const;
+    ggml_tensor * resolve_kv_tier_writeback_staged(
+            ggml_context * ctx, ggml_tensor * k_idxs,
+            ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
+    bool can_kv_tier_prefill_gather(int32_t il) const;
+    uint32_t get_kv_tier_gather_chunk(int32_t n_q, int32_t n_kv_sel) const;
+    uint32_t get_kv_tier_max_gather_rows(int32_t il) const;
+    ggml_tensor * resolve_kv_tier_prefill_gather(
+            ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool staged) const;
+    ggml_tensor * get_kv_tier_gather_k(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_kv_tier_gather_v(ggml_context * ctx, int32_t il) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -438,6 +469,14 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // Tiered KV residency (host backing + VRAM CLOCK metadata)
+        ggml_tensor * host_k    = nullptr;
+        ggml_tensor * host_v    = nullptr;
+        ggml_tensor * tier_meta = nullptr;
+        int32_t       tier_ws_idx       = -1;
+        int32_t       tier_layer_ord    = -1;
+        int32_t       tier_n_ws_layers  = 0;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -534,6 +573,45 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // Tiered KV residency configuration and per-layer host backing buffers:
+    uint32_t kv_resident_tokens = 0;
+    uint32_t kv_tier_page_size  = 4;
+    uint32_t kv_tier_n_slots    = 0;
+    uint32_t kv_tier_n_pages    = 0;
+    std::vector<ggml_context_ptr>        tier_host_ctxs;
+    std::vector<ggml_backend_buffer_ptr> tier_host_bufs;
+
+    struct kv_tier_workspace {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_tensor * stage_k      = nullptr;
+        ggml_tensor * stage_v      = nullptr;
+        ggml_tensor * stage_idxs   = nullptr;
+        ggml_tensor * gather_k_f16 = nullptr;
+        ggml_tensor * gather_v_f16 = nullptr;
+        uint32_t      stage_n_rows     = 0;
+        uint32_t      max_gather_rows  = 0;
+        uint32_t      n_layers         = 0;
+        ggml_type     stage_type_k     = GGML_TYPE_COUNT;
+        ggml_type     stage_type_v     = GGML_TYPE_COUNT;
+        int64_t       n_embd_k_gqa     = 0;
+        int64_t       n_embd_v_gqa     = 0;
+        bool          has_v            = false;
+    };
+    struct kv_tier_prefill_plan_hdr {
+        int64_t magic             = 0;
+        int64_t n_tokens          = 0;
+        int64_t is_contig         = 0;
+        int64_t contig_host_start = -1;
+        int64_t n_runs            = 0;
+        int64_t runs_ptr          = 0;
+    };
+    std::vector<kv_tier_workspace>           tier_workspaces;
+    mutable kv_tier_prefill_plan_hdr         tier_prefill_hdr {};
+    mutable std::vector<int64_t>             tier_prefill_runs;
+    mutable uint32_t                         tier_gather_chunk_cap = 512;
+
+    void reset_tier_meta() const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -711,6 +789,27 @@ public:
     virtual ggml_tensor * get_k_scale(int32_t il) const;
     virtual ggml_tensor * get_v_scale(int32_t il) const;
 
+    virtual bool is_kv_tiered(int32_t il) const;
+    virtual uint32_t get_kv_resident_tokens() const;
+    virtual ggml_tensor * resolve_kv_tier_write(ggml_context * ctx, ggml_tensor * k_idxs, int32_t il) const;
+    virtual ggml_tensor * resolve_kv_tier_writeback(
+            ggml_context * ctx, ggml_tensor * k_idxs, ggml_tensor * slot_k_idxs,
+            ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
+    virtual ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il) const;
+    virtual bool can_kv_tier_prefill_stage(int32_t il, int64_t n_tokens, const ggml_tensor * k_cur, const ggml_tensor * v_cur) const;
+    virtual ggml_tensor * cpy_k_kv_tier_stage(ggml_context * ctx, ggml_tensor * k_cur, int32_t il) const;
+    virtual ggml_tensor * cpy_v_kv_tier_stage(ggml_context * ctx, ggml_tensor * v_cur, int32_t il) const;
+    virtual ggml_tensor * resolve_kv_tier_writeback_staged(
+            ggml_context * ctx, ggml_tensor * k_idxs,
+            ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
+    virtual bool can_kv_tier_prefill_gather(int32_t il) const;
+    virtual uint32_t get_kv_tier_gather_chunk(int32_t n_q, int32_t n_kv_sel) const;
+    virtual uint32_t get_kv_tier_max_gather_rows(int32_t il) const;
+    virtual ggml_tensor * resolve_kv_tier_prefill_gather(
+            ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool staged) const;
+    virtual ggml_tensor * get_kv_tier_gather_k(ggml_context * ctx, int32_t il) const;
+    virtual ggml_tensor * get_kv_tier_gather_v(ggml_context * ctx, int32_t il) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
     //   - k_cur  [n_embd_head_k, n_head_k, n_tokens]
@@ -772,8 +871,8 @@ public:
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv = nullptr;
+    llama_context * lctx = nullptr;
 
     //
     // update context

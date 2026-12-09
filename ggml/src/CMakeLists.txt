@@ -456,7 +456,7 @@ function(ggml_add_cpu_backend_variant tag_name)
     if (GGML_SYSTEM_ARCH STREQUAL "x86")
         foreach (feat NATIVE
                       SSE42
-                      AVX AVX2 BMI2 AVX_VNNI FMA F16C
+                      AVX AVX2 BMI2 AVX_VNNI AVX_VNNI_INT8 FMA F16C
                       AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16
                       AMX_TILE AMX_INT8 AMX_BF16)
             set(GGML_${feat} OFF)
@@ -526,6 +526,7 @@ if (GGML_CPU_ALL_VARIANTS)
             ggml_add_cpu_backend_variant(zen4           SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16)
         endif()
         ggml_add_cpu_backend_variant(alderlake          SSE42 AVX F16C FMA AVX2 BMI2 AVX_VNNI)
+        ggml_add_cpu_backend_variant(arrowlake          SSE42 AVX F16C FMA AVX2 BMI2 AVX_VNNI AVX_VNNI_INT8)
         if (NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             # MSVC doesn't support AMX
             ggml_add_cpu_backend_variant(sapphirerapids SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16 AMX_TILE AMX_INT8)

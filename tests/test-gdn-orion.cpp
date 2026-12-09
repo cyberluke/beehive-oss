@@ -179,7 +179,7 @@ static void test_orion_primitives() {
     std::uniform_real_distribution<float> u_sym(-0.5f, 0.5f);
 
     const size_t seq_cases[] = { 1, 16, 64, 128 };
-    const size_t ch_cases[]  = { 128, 131, 2048 }; // includes non-multiple-of-4 tail
+    const size_t ch_cases[]  = { 128, 131, 141, 2048 }; // includes 8/4/1-element tails
 
     for (size_t seq : seq_cases) {
         for (size_t ch : ch_cases) {
@@ -259,12 +259,12 @@ static void test_ssm_conv_parity(ggml_backend_t cpu_backend) {
     std::mt19937 rng(2026);
     std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
 
-    const int64_t nr_cases[]  = { 6144, 8192, 131 }; // Bonsai-2 2B, 4B, and non-mult-4 tail
+    const int64_t nr_cases[]  = { 6144, 8192, 131, 141 }; // Bonsai-2 2B, 4B, and 8/4/1 tails
     const int64_t seq_cases[] = { 1, 16, 64, 128, 512 };
 
     for (int64_t nr : nr_cases) {
         for (int64_t n_t : seq_cases) {
-            if (nr == 131 && n_t > 64) continue;
+            if ((nr == 131 || nr == 141) && n_t > 64) continue;
             const int64_t n_s = (n_t <= 16) ? 2 : 1;
             const int64_t ncs = 3 + n_t;
 
@@ -784,6 +784,14 @@ static void benchmark_vs_beehive(ggml_backend_t cpu_backend, int n_threads) {
 int main(int argc, char ** argv) {
     (void) argc;
     (void) argv;
+
+    if (!std::getenv("BEEHIVE_GDN_ORION")) {
+#ifdef _WIN32
+        _putenv_s("BEEHIVE_GDN_ORION", "0");
+#else
+        setenv("BEEHIVE_GDN_ORION", "0", 0);
+#endif
+    }
 
     ggml_backend_t cpu_backend = ggml_backend_cpu_init();
     assert(cpu_backend != nullptr);

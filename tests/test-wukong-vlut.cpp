@@ -162,18 +162,27 @@ static bool test_matmul_parity() {
         int64_t k_cols;
     };
     const MatCase cases[] = {
-        { GGML_TYPE_PTQ1_0,  1,  80, 256 },
-        { GGML_TYPE_PTQ1_0,  4,  80, 256 },
-        { GGML_TYPE_PTQ1_0,  7,  80, 256 },
-        { GGML_TYPE_PTQ1_0,  9, 128, 384 },
-        { GGML_TYPE_PTQ1_0, 17,  64, 256 },
-        { GGML_TYPE_PTQ1_0, 35,  80, 256 },
-        { GGML_TYPE_PTQ1_0, 64,  64, 256 },
-        { GGML_TYPE_TQ1_0,   4,  64, 512 },
-        { GGML_TYPE_TQ1_0,  17,  80, 512 },
-        { GGML_TYPE_TQ2_0,   9,  80, 512 },
-        { GGML_TYPE_PQ2_0,  16,  80, 256 },
-        { GGML_TYPE_Q2_0,   12,  80, 192 },
+        { GGML_TYPE_PTQ1_0,   1,  80, 256 },
+        { GGML_TYPE_PTQ1_0,   4,  80, 256 },
+        { GGML_TYPE_PTQ1_0,   7,  80, 256 },
+        { GGML_TYPE_PTQ1_0,   9, 128, 384 },
+        { GGML_TYPE_PTQ1_0,  17,  64, 256 },
+        { GGML_TYPE_PTQ1_0,  35,  80, 256 },
+        { GGML_TYPE_PTQ1_0,  64,  64, 256 },
+        { GGML_TYPE_PTQ1_0, 128,  64, 256 },
+        { GGML_TYPE_TQ1_0,    1,  64, 512 },
+        { GGML_TYPE_TQ1_0,    4,  64, 512 },
+        { GGML_TYPE_TQ1_0,    8,  64, 512 },
+        { GGML_TYPE_TQ1_0,   17,  80, 512 },
+        { GGML_TYPE_TQ1_0,   32,  64, 512 },
+        { GGML_TYPE_TQ1_0,  128,  64, 512 },
+        { GGML_TYPE_TQ2_0,    9,  80, 512 },
+        { GGML_TYPE_PQ2_0,    1,  80, 256 },
+        { GGML_TYPE_PQ2_0,    8,  80, 256 },
+        { GGML_TYPE_PQ2_0,   16,  80, 256 },
+        { GGML_TYPE_PQ2_0,   32,  80, 256 },
+        { GGML_TYPE_PQ2_0,  128,  64, 256 },
+        { GGML_TYPE_Q2_0,    12,  80, 192 },
     };
     const enum wukong_vlut_encoding encs[] = {
         WUKONG_VLUT_ENC_C14_X16,
@@ -400,8 +409,8 @@ static void run_benchmark_suite(bool full_suite) {
         for (int ti = 0; ti < n_tcfgs; ++ti) {
             const int nth = t_cfgs[ti];
             printf("--- Threads = %d (units: GOPS, higher is better; ms in parens) ---\n", nth);
-            printf("%-5s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
-                   "M", "Wukong_C27_x16", "Wukong_C14_xor", "VLUT_C14_x16", "VLUT_C14_tiled", "VLUT_C27_tiled", "VLUT_C41_tiled", "VLUT_I4_tiled");
+            printf("%-5s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
+                   "M", "Wukong_C27_x16", "Wukong_C14_xor", "VLUT_C14_x16", "VLUT_C27_x16", "VLUT_C14_tiled", "VLUT_C27_tiled", "VLUT_C41_tiled", "VLUT_I4_tiled");
 
             for (int mi = 0; mi < n_ms; ++mi) {
                 const int M = ms[mi];
@@ -499,6 +508,7 @@ static void run_benchmark_suite(bool full_suite) {
                 };
 
                 const double ms_vc14x = bench_vlut(WUKONG_VLUT_ENC_C14_X16,   w_c14x16, 0);
+                const double ms_vc27x = bench_vlut(WUKONG_VLUT_ENC_C27_X16,   w_c27x16, 0);
                 const double ms_vc14t = bench_vlut(WUKONG_VLUT_ENC_C14_TILED, w_c14t,   0);
                 const double ms_vc27t = bench_vlut(WUKONG_VLUT_ENC_C27_TILED, w_c27t,   0);
                 const double ms_vc41t = bench_vlut(WUKONG_VLUT_ENC_C41_TILED, w_c41t,   0);
@@ -510,17 +520,17 @@ static void run_benchmark_suite(bool full_suite) {
                     snprintf(buf, sizeof(buf), "%5.1f (%5.2f)", gops, ms_val);
                     return std::string(buf);
                 };
-                printf("%-5d | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
+                printf("%-5d | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
                        M,
                        fmt(ms_c27).c_str(), fmt(ms_c14).c_str(),
-                       fmt(ms_vc14x).c_str(), fmt(ms_vc14t).c_str(),
+                       fmt(ms_vc14x).c_str(), fmt(ms_vc27x).c_str(), fmt(ms_vc14t).c_str(),
                        fmt(ms_vc27t).c_str(), fmt(ms_vc41t).c_str(), fmt(ms_vi4t).c_str());
             }
         }
     }
 
     if (full_suite) {
-        // Also screen TQ1_0 (Q8_K) and PQ2_0 (Strategy A vs VLUT_C16_tiled) on Bonsai-2 2B_up (6144x2048)
+        // Also screen TQ1_0 (Q8_K) and PQ2_0 (Strategy A vs VLUT_C16_tiled / VLUT_C16_x16) on Bonsai-2 2B_up (6144x2048)
         const int64_t N = 6144, K = 2048;
         std::vector<float> wf((size_t) N * K);
         fill_rand_f32(wf, 0xABCDu, 1.0f);
@@ -530,6 +540,12 @@ static void run_benchmark_suite(bool full_suite) {
         quantize_tq1_0(wf.data(), raw_tq.data(), N, K, nullptr);
         std::vector<block_tq1_0_c27x16> w_tq_c27((size_t) (N / 16) * (K / QK_K));
         wukong_vlut_pack(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C27_X16, raw_tq.data(), raw_tq.size() * sizeof(block_tq1_0), w_tq_c27.data(), w_tq_c27.size() * sizeof(block_tq1_0_c27x16), N, K);
+        std::vector<uint8_t> w_tq_c14x(wukong_vlut_packed_size(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C14_X16, N, K));
+        wukong_vlut_pack(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C14_X16, raw_tq.data(), raw_tq.size() * sizeof(block_tq1_0), w_tq_c14x.data(), w_tq_c14x.size(), N, K);
+        std::vector<uint8_t> w_tq_c27x(wukong_vlut_packed_size(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C27_X16, N, K));
+        std::memcpy(w_tq_c27x.data(), w_tq_c27.data(), w_tq_c27x.size());
+        std::vector<uint8_t> w_tq_c14t(wukong_vlut_packed_size(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C14_TILED, N, K));
+        wukong_vlut_pack(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C14_TILED, raw_tq.data(), raw_tq.size() * sizeof(block_tq1_0), w_tq_c14t.data(), w_tq_c14t.size(), N, K);
         std::vector<uint8_t> w_tq_c27t(wukong_vlut_packed_size(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C27_TILED, N, K));
         wukong_vlut_pack(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C27_TILED, raw_tq.data(), raw_tq.size() * sizeof(block_tq1_0), w_tq_c27t.data(), w_tq_c27t.size(), N, K);
         std::vector<uint8_t> w_tq_c41t(wukong_vlut_packed_size(GGML_TYPE_TQ1_0, WUKONG_VLUT_ENC_C41_TILED, N, K));
@@ -538,8 +554,9 @@ static void run_benchmark_suite(bool full_suite) {
         printf("\n=== TQ1_0 (Q8_K) Bonsai2B_up (6144x2048), Threads = 1 & %d ===\n", hw_threads);
         for (int ti = 0; ti < 2; ++ti) {
             const int nth = (ti == 0) ? 1 : hw_threads;
-            printf("--- Threads = %d ---\n%-5s | %-15s | %-15s | %-15s\n", nth, "M", "Wukong_C27_tq1", "VLUT_C27_tiled", "VLUT_C41_tiled");
-            for (int M : { 1, 4, 8, 16, 32, 64 }) {
+            printf("--- Threads = %d ---\n%-5s | %-15s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
+                   nth, "M", "Wukong_C27_tq1", "VLUT_C14_x16", "VLUT_C27_x16", "VLUT_C14_tiled", "VLUT_C27_tiled", "VLUT_C41_tiled");
+            for (int M : { 1, 4, 8, 16, 32, 64, 128 }) {
                 const double ops = 2.0 * (double) M * (double) N * (double) K;
                 std::vector<float> af((size_t) M * K);
                 fill_rand_f32(af, 0x3333u + (uint32_t) M, 1.0f);
@@ -590,14 +607,18 @@ static void run_benchmark_suite(bool full_suite) {
                         });
                     }, 1, 3);
                 };
+                const double ms_c14x = bench_tq(WUKONG_VLUT_ENC_C14_X16,   w_tq_c14x);
+                const double ms_c27x = bench_tq(WUKONG_VLUT_ENC_C27_X16,   w_tq_c27x);
+                const double ms_c14t = bench_tq(WUKONG_VLUT_ENC_C14_TILED, w_tq_c14t);
                 const double ms_c27t = bench_tq(WUKONG_VLUT_ENC_C27_TILED, w_tq_c27t);
                 const double ms_c41t = bench_tq(WUKONG_VLUT_ENC_C41_TILED, w_tq_c41t);
-                printf("%-5d | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)\n",
-                       M, ops / (ms_base * 1e6), ms_base, ops / (ms_c27t * 1e6), ms_c27t, ops / (ms_c41t * 1e6), ms_c41t);
+                printf("%-5d | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)\n",
+                       M, ops / (ms_base * 1e6), ms_base, ops / (ms_c14x * 1e6), ms_c14x, ops / (ms_c27x * 1e6), ms_c27x,
+                       ops / (ms_c14t * 1e6), ms_c14t, ops / (ms_c27t * 1e6), ms_c27t, ops / (ms_c41t * 1e6), ms_c41t);
             }
         }
 
-        // 2) PQ2_0 (4-valued): Wukong Strategy A 4x4 vs VLUT_C16_tiled
+        // 2) PQ2_0 (4-valued): Wukong Strategy A 4x4 vs VLUT_C16_x16 vs VLUT_C16_tiled
         std::vector<block_pq2_0> raw_pq((size_t) N * (K / QK_PQ2_0));
         quantize_pq2_0(wf.data(), raw_pq.data(), N, K, nullptr);
         std::vector<block_pq2_0x4> w_pq_4x4((size_t) (N / 4) * (K / QK_PQ2_0));
@@ -606,14 +627,16 @@ static void run_benchmark_suite(bool full_suite) {
                 wukong_pack_pq2_0x4(raw_pq.data() + r * (K / QK_PQ2_0) + b, K / QK_PQ2_0, w_pq_4x4.data() + (r / 4) * (K / QK_PQ2_0) + b);
             }
         }
+        std::vector<uint8_t> w_pq_c16x(wukong_vlut_packed_size(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_X16, N, K));
+        wukong_vlut_pack(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_X16, raw_pq.data(), raw_pq.size() * sizeof(block_pq2_0), w_pq_c16x.data(), w_pq_c16x.size(), N, K);
         std::vector<uint8_t> w_pq_c16t(wukong_vlut_packed_size(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, N, K));
         wukong_vlut_pack(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, raw_pq.data(), raw_pq.size() * sizeof(block_pq2_0), w_pq_c16t.data(), w_pq_c16t.size(), N, K);
 
         printf("\n=== PQ2_0 (4-valued) Bonsai2B_up (6144x2048), Threads = 1 & %d ===\n", hw_threads);
         for (int ti = 0; ti < 2; ++ti) {
             const int nth = (ti == 0) ? 1 : hw_threads;
-            printf("--- Threads = %d ---\n%-5s | %-15s | %-15s\n", nth, "M", "StrategyA_4x4", "VLUT_C16_tiled");
-            for (int M : { 1, 4, 8, 16, 32, 64 }) {
+            printf("--- Threads = %d ---\n%-5s | %-15s | %-15s | %-15s\n", nth, "M", "StrategyA_4x4", "VLUT_C16_x16", "VLUT_C16_tiled");
+            for (int M : { 1, 4, 8, 16, 32, 64, 128 }) {
                 const double ops = 2.0 * (double) M * (double) N * (double) K;
                 std::vector<float> af((size_t) M * K);
                 fill_rand_f32(af, 0x4444u + (uint32_t) M, 1.0f);
@@ -653,31 +676,36 @@ static void run_benchmark_suite(bool full_suite) {
                         }
                     });
                 }, 1, 3);
-                const int B = wukong_vlut_select_tile_m(M, WUKONG_VLUT_ENC_C16_TILED);
-                std::vector<uint8_t> act_b(wukong_vlut_act_size(WUKONG_VLUT_ACT_Q8_0, M, K, B));
-                const double ms_c16t = bench_ms([&]() {
-                    run_mt([&](int ith, int n_t) {
-                        wukong_vlut_quantize_act(WUKONG_VLUT_ACT_Q8_0, af.data(), (size_t) K, act_b.data(), M, K, B, ith, n_t);
-                    });
-                    run_mt([&](int ith, int n_t) {
-                        const int64_t st0 = (ith * (N / 64)) / n_t;
-                        const int64_t st1 = ((ith + 1) * (N / 64)) / n_t;
-                        const int64_t c0  = st0 * 64;
-                        const int64_t c1  = st1 * 64;
-                        if (c0 < c1) {
-                            wukong_vlut_gemm(GGML_TYPE_PQ2_0, WUKONG_VLUT_ENC_C16_TILED, WUKONG_VLUT_ACT_Q8_0, K,
-                                             dst.data(), (size_t) N, w_pq_c16t.data(), act_b.data(), M, N, c0, c1, B, WUKONG_VLUT_SIGN_AUTO);
-                        }
-                    });
-                }, 1, 3);
-                printf("%-5d | %5.1f (%5.2f)   | %5.1f (%5.2f)\n",
-                       M, ops / (ms_sa * 1e6), ms_sa, ops / (ms_c16t * 1e6), ms_c16t);
+                auto bench_pq = [&](enum wukong_vlut_encoding enc, const std::vector<uint8_t> & wb) {
+                    const int B = wukong_vlut_select_tile_m(M, enc);
+                    std::vector<uint8_t> act_b(wukong_vlut_act_size(WUKONG_VLUT_ACT_Q8_0, M, K, B));
+                    return bench_ms([&]() {
+                        run_mt([&](int ith, int n_t) {
+                            wukong_vlut_quantize_act(WUKONG_VLUT_ACT_Q8_0, af.data(), (size_t) K, act_b.data(), M, K, B, ith, n_t);
+                        });
+                        run_mt([&](int ith, int n_t) {
+                            const int64_t st0 = (ith * (N / 64)) / n_t;
+                            const int64_t st1 = ((ith + 1) * (N / 64)) / n_t;
+                            const int64_t c0  = st0 * 64;
+                            const int64_t c1  = st1 * 64;
+                            if (c0 < c1) {
+                                wukong_vlut_gemm(GGML_TYPE_PQ2_0, enc, WUKONG_VLUT_ACT_Q8_0, K,
+                                                 dst.data(), (size_t) N, wb.data(), act_b.data(), M, N, c0, c1, B, WUKONG_VLUT_SIGN_AUTO);
+                            }
+                        });
+                    }, 1, 3);
+                };
+                const double ms_c16x = bench_pq(WUKONG_VLUT_ENC_C16_X16,   w_pq_c16x);
+                const double ms_c16t = bench_pq(WUKONG_VLUT_ENC_C16_TILED, w_pq_c16t);
+                printf("%-5d | %5.1f (%5.2f)   | %5.1f (%5.2f)   | %5.1f (%5.2f)\n",
+                       M, ops / (ms_sa * 1e6), ms_sa, ops / (ms_c16x * 1e6), ms_c16x, ops / (ms_c16t * 1e6), ms_c16t);
             }
         }
     }
 }
 
 int main(int argc, char ** argv) {
+    printf("[simd] wukong-vlut kernel mode: %s\n", wukong_vlut_simd_mode());
     bool full_bench = false;
     bool skip_bench = false;
     for (int i = 1; i < argc; ++i) {

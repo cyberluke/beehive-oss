@@ -82,6 +82,9 @@ struct cpuid_x86 {
     bool AVX512_FP16(void) { return f_7_edx[23]; }
     bool AVX512_BF16(void) { return f_7_1_eax[5]; }
     bool AVX_VNNI(void) { return f_7_1_eax[4]; }
+    bool AVX_IFMA(void) { return f_7_1_eax[23]; }
+    bool AVX_VNNI_INT8(void) { return f_7_1_edx[4]; }
+    bool AVX_VNNI_INT16(void) { return f_7_1_edx[5]; }
 
     bool AMX_TILE(void) { return f_7_edx[24]; }
     bool AMX_INT8(void) { return f_7_edx[25]; }
@@ -149,6 +152,7 @@ struct cpuid_x86 {
             f_7_edx = data[7][3];
             cpuidex(cpui.data(), 7, 1);
             f_7_1_eax = cpui[0];
+            f_7_1_edx = cpui[3];
         }
 
         // calling __cpuid with 0x80000000 as the function_id argument
@@ -188,6 +192,7 @@ struct cpuid_x86 {
     std::bitset<32> f_7_ecx;
     std::bitset<32> f_7_edx;
     std::bitset<32> f_7_1_eax;
+    std::bitset<32> f_7_1_edx;
     std::bitset<32> f_81_ecx;
     std::bitset<32> f_81_edx;
 };
@@ -346,6 +351,10 @@ static int ggml_backend_cpu_x86_score() {
 #ifdef GGML_AMX_INT8
     if (!amx_os || !is.AMX_INT8()) { return 0; }
     score += 1<<11;
+#endif
+#ifdef GGML_AVX_VNNI_INT8
+    if (!ymm_os || !is.AVX_VNNI_INT8()) { return 0; }
+    score += 1<<12;
 #endif
 
     return score;

@@ -36,13 +36,57 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+struct llama_moe_cache_stats {
+    size_t hits_small           = 0;
+    size_t misses_small         = 0;
+    size_t cpu_small            = 0;
+    size_t bytes_small          = 0;
+    size_t hits_large           = 0;
+    size_t misses_large         = 0;
+    size_t cpu_large            = 0;
+    size_t bytes_large          = 0;
+    size_t copy_hits            = 0;
+    size_t copy_bytes           = 0;
+    size_t sync_calls           = 0;
+    size_t d2h_sel_bytes        = 0;
+    size_t h2d_slot_map_bytes   = 0;
+    size_t d2d_slot_map_bytes   = 0;
+    size_t zero_split_lookups   = 0;
+    size_t device_lru_lookups   = 0;
+    size_t device_lru_hits      = 0;
+    size_t device_lru_misses    = 0;
+    size_t device_lru_bytes     = 0;
+    size_t cuda_graphs          = 0;
+    size_t wide64_lookups       = 0;
+    float  cpu_share_prefill    = 0.0f;
+    float  cpu_share_decode     = 0.0f;
+    float  last_cpu_share       = 0.0f;
+};
+
+struct llama_moe_cache_elastic_stats {
+    bool    elastic_enabled    = false;
+    bool    vmm_active         = false;
+    size_t  vmm_granularity    = 0;
+    size_t  reserved_bytes     = 0;
+    size_t  mapped_bytes       = 0;
+    int32_t decode_slots       = 0;
+    int32_t active_slots       = 0;
+    size_t  shrink_count       = 0;
+    size_t  expand_count       = 0;
+    size_t  relocated_experts  = 0;
+    size_t  displaced_recorded = 0;
+    size_t  warm_refilled      = 0;
+    double  last_shrink_ms     = 0.0;
+    double  last_expand_ms     = 0.0;
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t elastic_mode = -1);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -70,6 +114,15 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    llama_moe_cache_stats get_stats() const;
+
+    // Elastic CUDA VMM prefill <-> decode rebalancing
+    bool is_elastic() const;
+    bool is_shrunk() const;
+    size_t shrink_for_prefill(size_t bytes_needed);
+    bool expand_for_decode(size_t max_bytes_avail = SIZE_MAX);
+    llama_moe_cache_elastic_stats get_elastic_stats() const;
 
 private:
     struct impl;

@@ -2713,6 +2713,10 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    GGML_API void ggml_lightning_indexer_set_top_k(
+            struct ggml_tensor  * dst,
+            int32_t               n_top);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.
@@ -2781,6 +2785,55 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // compact top-k row indices: pack live picks (from blocks) and extra cells into [n_kv_rows, ne1, ne2, ne3] I32
+    // dead and padded slots are written as -1
+    GGML_API struct ggml_tensor * ggml_top_k_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv,
+            int64_t               n_kv_rows);
+
+    // compact F16 mask for kv_rows: 0.0f if row >= 0 (and finite in causal_mask if provided), else -inf
+    GGML_API struct ggml_tensor * ggml_kv_rows_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kv_rows,
+            struct ggml_tensor  * causal_mask,
+            int64_t               n_kv);
+
+    // filter kq_mask_tail by kv_rows: keep finite entries whose cell (tail_bias_read_idxs - i*n_kv) is in kv_rows, else -inf
+    GGML_API struct ggml_tensor * ggml_kv_rows_tail_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kq_mask_tail,
+            struct ggml_tensor  * kv_rows,
+            struct ggml_tensor  * tail_bias_read_idxs,
+            int64_t               n_kv);
+
+    // Resolve physical KV cell IDs to VRAM page-slot row IDs using CLOCK second-chance replacement.
+    // submode: 0 = write-allocate (idxs -> slot_idxs, load missing partial pages from host),
+    //          1 = writeback (copy vram[slot_idxs] -> host[idxs], returns 1-elem I32),
+    //          2 = read-resolve (kv_rows -> slot_kv_rows, load missing pages from host).
+    GGML_API struct ggml_tensor * ggml_kv_tier_resolve(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * idxs,
+            struct ggml_tensor  * vram_k,
+            struct ggml_tensor  * vram_v,
+            struct ggml_tensor  * host_k,
+            struct ggml_tensor  * host_v,
+            struct ggml_tensor  * tier_meta,
+            struct ggml_tensor  * aux_idxs,
+            struct ggml_tensor  * dep0,
+            struct ggml_tensor  * dep1,
+            int32_t               submode,
+            int32_t               page_size);
+
+    // attach per-slice kv_rows [n_kv_rows, n_slices] I32 to a GGML_OP_KVARN_VIEW (unwrapping reshape/permute)
+    GGML_API void ggml_kvarn_view_set_kv_rows(
+            struct ggml_tensor * kvarn_view,
+            struct ggml_tensor * kv_rows);
 
     // custom operators
 

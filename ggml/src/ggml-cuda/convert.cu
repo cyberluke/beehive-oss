@@ -435,6 +435,40 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     }
 }
 
+static __global__ void convert_f8_e4m3_to_fp16_rows(
+        const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t k, const int64_t ne01, const int32_t * __restrict__ rows, const int64_t n_rows) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+    const int64_t row_slot = (int64_t) blockIdx.x;
+    const int64_t i01 = row_slot < n_rows ? (int64_t) rows[row_slot] : 0;
+    if (i01 < 0 || i01 >= ne01) {
+        return;
+    }
+    const ggml_fp8_e4m3_t * __restrict__ x_row = (const ggml_fp8_e4m3_t *) vx + i01 * k;
+    half * __restrict__ y_row = y + i01 * k;
+    for (int64_t idx = (int64_t) blockIdx.y * blockDim.x + threadIdx.x; idx < k; idx += (int64_t) gridDim.y * blockDim.x) {
+        y_row[idx] = ggml_cuda_cast<half>(x_row[idx]);
+    }
+#else
+    GGML_UNUSED_VARS(vx, y, k, ne01, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static void convert_f8_e4m3_to_fp16_rows_cuda(
+        const void * vx, half * y,
+        const int64_t k, const int64_t ne01, const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    if (ne01 <= 0 || k <= 0) {
+        return;
+    }
+    const int64_t block_x = k < 256 ? 128 : 256;
+    const int64_t grid_y  = std::min<int64_t>((k + block_x - 1) / block_x, 65535);
+    const int64_t grid_x  = n_rows + 1;
+    const dim3 block_dims((unsigned int) block_x, 1, 1);
+    const dim3 block_nums((unsigned int) grid_x, (unsigned int) grid_y, 1);
+    convert_f8_e4m3_to_fp16_rows<<<block_nums, block_dims, 0, stream>>>(vx, y, k, ne01, rows, n_rows);
+}
+
 template<typename dst_t>
 static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
@@ -885,6 +919,9 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
     }
+    if (type == GGML_TYPE_F8_E4M3) {
+        return convert_f8_e4m3_to_fp16_rows_cuda;
+    }
     return nullptr;
 }
 
@@ -1010,11 +1047,30 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK2_1, 2, dequantize_q2_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_IQ4_NL:
+            return dequantize_block_iq4_nl_nc_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:
             return nullptr;
+    }
+}
+
+void ggml_cuda_cpy_iq4_nl_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
+    GGML_ASSERT(src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src1));
+    if (ggml_is_contiguous(src0)) {
+        dequantize_row_iq4_nl_cuda<float>(src0->data, (float *) src1->data, ggml_nelements(src0), ctx.stream());
+    } else {
+        const size_t ts = ggml_type_size(GGML_TYPE_IQ4_NL);
+        const int64_t s01 = src0->nb[1] / ts;
+        const int64_t s02 = src0->nb[2] / ts;
+        const int64_t s03 = src0->nb[3] / ts;
+        dequantize_block_iq4_nl_nc_cuda<float>(
+            src0->data, (float *) src1->data,
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+            s01, s02, s03, ctx.stream());
     }
 }

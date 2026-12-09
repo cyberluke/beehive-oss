@@ -8907,7 +8907,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             if (tmac_q3k < 0) {
                 tmac_q3k = wukong_tmac_autotune_beats_4x4(GGML_TYPE_Q3_K, 2048, 2048, nullptr, nullptr) ? 1 : 0;
             }
-            if (tmac_q3k == 1 && cur->ne[1] % 16 == 0) {
+            if (tmac_q3k == 1 && ggml_n_dims(cur) == 2 && cur->ne[1] % 16 == 0) {
                 return &q3_K_tmac_x16;
             }
             if (cur->ne[1] % 4 == 0 && ggml_cpu_repack_q3_K_auto_policy(cur) == 1) {
@@ -8922,7 +8922,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             if (tmac_q4k < 0) {
                 tmac_q4k = wukong_tmac_autotune_beats_4x4(GGML_TYPE_Q4_K, 2048, 2048, nullptr, nullptr) ? 1 : 0;
             }
-            if (tmac_q4k == 1 && cur->ne[1] % 16 == 0) {
+            if (tmac_q4k == 1 && ggml_n_dims(cur) == 2 && cur->ne[1] % 16 == 0) {
                 return &q4_K_tmac_x16;
             }
         }
@@ -8989,7 +8989,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
         if (x86_piledriver_simd && !ggml_cpu_has_avx2()) {
-            if (cur->ne[1] >= 4 && ggml_cpu_repack_q6_K_auto_policy(cur) == 1) {
+            const bool rows_ok = ggml_n_dims(cur) == 2 ? (cur->ne[1] >= 4) : (cur->ne[1] % 4 == 0);
+            if (rows_ok && ggml_cpu_repack_q6_K_auto_policy(cur) == 1) {
                 if (dense_st_q6k && cur->ne[1] >= 32) {
                     return &q6_K_4x4_st8_q8_K;
                 }
@@ -9049,9 +9050,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         if (x86_wukong_simd) {
             const int blocklen = ggml_wukong_cpu_q8_0_blocklen();
             if (blocklen != 0 && cur->ne[1] % 4 == 0) {
+                const bool vnni_no_int8 =
+                    ggml_cpu_has_avx_vnni() && !ggml_cpu_has_avx_vnni_int8();
                 const bool vnni_fallback =
-                    (blocklen == 4 && ggml_cpu_has_avx_vnni() && !ggml_wukong_cpu_q8_0_4x4_forced()) ||
-                    (blocklen == 8 && ggml_cpu_has_avx_vnni() && !ggml_wukong_cpu_q8_0_forced());
+                    (blocklen == 4 && vnni_no_int8 && !ggml_wukong_cpu_q8_0_4x4_forced()) ||
+                    (blocklen == 8 && vnni_no_int8 && !ggml_wukong_cpu_q8_0_forced());
                 if (vnni_fallback) {
                     ggml_wukong_cpu_q8_0_dispatch_note(
                         "fallback: VNNI stays native; set repack4x4 or repack4x8 to force",
@@ -9137,12 +9140,14 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                                   (pol == WUKONG_TERNARY_REPACK_AUTO && (mode == BEEHIVE_TERNARY_A || mode == BEEHIVE_TERNARY_B));
             const bool st4_ok = use_supertile && cur->ne[1] >= 64 && cur->ne[1] % 64 == 0;
             if (want_x16 && cur->ne[1] % 16 == 0) {
-                // lm_head (ne[1] >= 32768) only ever runs nr==1 GEMV: keep C-27 x16_st4 with zero C-14/dual bloat.
+                // lm_head (ne[1] >= 32768) only ever runs nr==1 GEMV: on !AVX2 (Piledriver) keep C-27 x16_st4
+                // with zero C-14/dual bloat; on AVX2, 256-bit C-14 x16_st4 beats C-27 on both GEMV and GEMM.
+                const bool allow_c14_here = !is_lmhead || ggml_cpu_has_avx2();
                 if (!is_lmhead && is_hybrid_mode && (cur->type == GGML_TYPE_PTQ1_0 || cur->type == GGML_TYPE_TQ1_0)) {
                     if (cur->type == GGML_TYPE_PTQ1_0) return st4_ok ? (const ggml::cpu::tensor_traits *)&ptq1_0_c27_c14_hybrid_x16_st4 : (const ggml::cpu::tensor_traits *)&ptq1_0_c27_c14_hybrid_x16;
                     return st4_ok ? (const ggml::cpu::tensor_traits *)&tq1_0_c27_c14_hybrid_x16_st4 : (const ggml::cpu::tensor_traits *)&tq1_0_c27_c14_hybrid_x16;
                 }
-                if (!is_lmhead && (is_c14_mode || is_prefill_wl)) {
+                if (allow_c14_here && (is_c14_mode || is_prefill_wl)) {
                     const ggml_beehive_ternary_mode eff_c14 = is_c14_mode ? mode : BEEHIVE_TERNARY_C14;
                     switch (cur->type) {
                         case GGML_TYPE_PTQ1_0:

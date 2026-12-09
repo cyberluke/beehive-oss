@@ -139,13 +139,15 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t row_used   = top_k + top_k * top_k;
 
     const ggml_tensor * output_projection = llama_model_dflash::get_lm_head(g, model);
-    const ggml_backend_dev_t output_dev = ggml_backend_buft_get_device(
-            ggml_backend_buffer_get_type(output_projection->buffer));
+    const ggml_backend_dev_t output_dev = output_projection->buffer
+        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output_projection->buffer))
+        : nullptr;
     bool graph_is_split = false;
     for (const llama_device & device : model.devices) {
         graph_is_split |= device.is_meta && ggml_backend_meta_device_count(device.dev) > 1;
     }
-    const bool output_is_split = ggml_backend_dev_is_meta(output_dev) &&
+    const bool output_is_split = output_dev != nullptr &&
+            ggml_backend_dev_is_meta(output_dev) &&
             ggml_backend_meta_device_count(output_dev) > 1;
     ggml_tensor * selector_logits = ggml_cont(ctx0, res->t_logits);
     g.cb(selector_logits, output_is_split || graph_is_split

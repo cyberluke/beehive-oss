@@ -341,6 +341,27 @@ void test_intel_hybrid_and_amd_smt_distinction() {
     CHECK(ggml_topology_compute_plan(&intel, 0, nullptr, false, false, 0, &p_intel));
     CHECK(p_intel.policy == GGML_CPU_ARCH_POLICY_HETEROGENEOUS_HYBRID);
     CHECK(p_intel.default_workers == 8);
+    CHECK(p_intel.pin_threads);
+    for (int w = 0; w < p_intel.n_workers; ++w) {
+        CHECK(ggml_topology_cpuset_count(&p_intel.workers[w].mask) == 8);
+        for (int i = 0; i < 24; ++i) {
+            CHECK(ggml_topology_cpuset_isset(&p_intel.workers[w].mask, i) ==
+                  ggml_topology_cpuset_isset(&intel.p_core_mask, i));
+        }
+    }
+
+    // Explicit user mask targeting E-cores must override default P-core pinning.
+    ggml_topology_cpuset e_only;
+    ggml_topology_cpuset_zero(&e_only);
+    ggml_topology_cpuset_set(&e_only, 4);
+    ggml_topology_cpuset_set(&e_only, 5);
+    ggml_topology_worker_plan p_intel_e = {};
+    CHECK(ggml_topology_compute_plan(&intel, 2, &e_only, true, false, 0, &p_intel_e));
+    CHECK(p_intel_e.pin_threads);
+    CHECK(p_intel_e.used_explicit_user_mask);
+    CHECK(ggml_topology_cpuset_count(&p_intel_e.workers[0].mask) == 2);
+    CHECK(ggml_topology_cpuset_isset(&p_intel_e.workers[0].mask, 4));
+    CHECK(ggml_topology_cpuset_isset(&p_intel_e.workers[0].mask, 5));
 
     // AMD Zen SMT: family 0x19 -> MUST NOT classify as Piledriver CMT.
     ggml_topology_snapshot zen = {};

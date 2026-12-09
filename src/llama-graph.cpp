@@ -15,6 +15,7 @@
 #include "llama-kv-cache-dsv4.h"
 #include "llama-kv-cache-kvarn.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -136,11 +137,47 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool should_skip_qsa_attn_mask(
+        llm_arch arch,
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch) {
+    if (arch != LLM_ARCH_QWEN4EXP || !cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+        return false;
+    }
+    if (!mctx || mctx->get_tail_tokens() != 0 || hparams.indexer_kpool == 0) {
+        return false;
+    }
+    if (const char * env = std::getenv("LLAMA_KV_ROWS_DISABLE")) {
+        if (std::strcmp(env, "1") == 0) {
+            return false;
+        }
+    }
+    const auto * kv = mctx->get_kv();
+    if (kv && kv->get_n_stream() != 1 && ubatch.n_tokens != 1) {
+        return false;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.has_kv(il) && !hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] == 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        bool skip_mask = false) {
+    if (skip_mask) {
+        return attn_mask.raw == nullptr && attn_mask.rows == nullptr;
+    }
+    if (attn_mask.raw == nullptr && attn_mask.rows == nullptr) {
+        return false;
+    }
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -1041,9 +1078,11 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
              self_tail_bias_read_idxs->ne[1] == params.ubatch.n_tokens);
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    const bool skip_mask = should_skip_qsa_attn_mask(params.model->arch, hparams, params.cparams, mctx, params.ubatch);
+    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams, skip_mask);
     res &= self_kq_mask_tail == nullptr ||
             (self_kq_mask_tail->ne[0] == tail_attention_stride &&
+             self_attn_mask.raw != nullptr &&
              self_kq_mask_tail->ne[1] == self_attn_mask.raw->ne[1] &&
              self_kq_mask_tail->ne[3] == self_attn_mask.raw->ne[3]);
 
@@ -1740,7 +1779,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    const auto * mctx_idx_hyb = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx->get_attn_memory_context());
+    const bool skip_mask = mctx_idx_hyb != nullptr && mctx_idx_hyb->get_idx() != nullptr &&
+            should_skip_qsa_attn_mask(params.model->arch, inp_attn->hparams, params.cparams, mctx->get_attn_kv_context(), params.ubatch);
+    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams, skip_mask);
     res &= inp_attn->self_tail_read_idxs == nullptr ||
             (inp_attn->self_tail_read_idxs->ne[0] == tail_attention_stride &&
              inp_attn->self_tail_read_idxs->ne[1] == params.ubatch.n_tokens);
@@ -1752,6 +1794,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
              inp_attn->self_tail_bias_read_idxs->ne[1] == params.ubatch.n_tokens);
     res &= inp_attn->self_kq_mask_tail == nullptr ||
             (inp_attn->self_kq_mask_tail->ne[0] == tail_attention_stride &&
+             inp_attn->self_attn_mask.raw != nullptr &&
              inp_attn->self_kq_mask_tail->ne[1] == inp_attn->self_attn_mask.raw->ne[1] &&
              inp_attn->self_kq_mask_tail->ne[3] == inp_attn->self_attn_mask.raw->ne[3]);
 
@@ -3711,7 +3754,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     GGML_ASSERT(!tail_read_idxs || use_native_tail);
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs) && (!k_tail || use_native_tail);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
-    GGML_ASSERT(!kv_rows || !k_tail);
+    GGML_ASSERT(!kv_rows || !k_tail || use_native_tail);
     GGML_ASSERT(!bias_idxs || !k_tail);
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
@@ -3733,10 +3776,25 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_rows) {
+        const auto is_kvarn_view = [](const ggml_tensor * t) {
+            while (t != nullptr && (t->op == GGML_OP_PERMUTE || t->op == GGML_OP_RESHAPE)) {
+                t = t->src[0];
+            }
+            return t != nullptr && t->op == GGML_OP_KVARN_VIEW;
+        };
+        const bool kvarn_body = is_kvarn_view(k) && is_kvarn_view(v);
+
+        if (kv_rows && (!use_native_tail || !kvarn_body)) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            if (use_native_tail) {
+                cur->src[5] = nullptr; // slots src[5..9] hold k_tail..run_desc; kv_rows attaches to src[10]
+            }
         } else {
+            if (kv_rows && use_native_tail && kvarn_body) {
+                ggml_kvarn_view_set_kv_rows(k, kv_rows);
+                ggml_kvarn_view_set_kv_rows(v, kv_rows);
+            }
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
@@ -3754,6 +3812,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                             kq_mask_tail, tail_query_order, tail_run_desc) :
                     ggml_kv_tail_attention_merge(
                             ctx0, cur, k_tail, v_tail, kq_mask_tail, tail_query_order, tail_run_desc);
+            if (kv_rows && !kvarn_body) {
+                GGML_ASSERT(k_tail_current == nullptr && v_tail_current == nullptr);
+                cur->src[10] = kv_rows;
+            }
             if (tail_bodyless) {
                 ggml_flash_attn_ext_set_kv_tail_bodyless(cur);
             }
@@ -3761,7 +3823,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_flash_attn_ext_set_kv_tail_history_slots(cur, int32_t(tail_history_slots));
             }
         }
-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+        res->add_fused_node({(kv_rows && !use_native_tail) ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
@@ -3960,9 +4022,10 @@ static void validate_native_tail_operation(
         throw std::logic_error(format(
                 "KV tail layer %d advertised native attention but built no final FlashAttention operation", il));
     }
-    const bool has_current = op->src[10] != nullptr || op->src[11] != nullptr;
-    if ((op->src[10] == nullptr) != (op->src[11] == nullptr) ||
-            has_current != route->has_current) {
+    const bool has_kv_rows_tail = op->src[10] != nullptr && op->src[10]->type == GGML_TYPE_I32 && op->src[11] == nullptr;
+    const bool has_current = !has_kv_rows_tail && (op->src[10] != nullptr || op->src[11] != nullptr);
+    if ((!has_kv_rows_tail && (op->src[10] == nullptr) != (op->src[11] == nullptr)) ||
+            (!has_kv_rows_tail && has_current != route->has_current)) {
         throw std::logic_error(format(
                 "KV tail layer %d current-segment descriptor does not match the final operation", il));
     }
@@ -4184,7 +4247,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    bool skip_attn_mask = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -4194,7 +4258,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        if (!skip_attn_mask) {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        }
 
         build_attn_inp_tail(ctx0, ubatch, mctx_cur, inp->self_attn_mask.raw,
                 inp->self_tail_idxs, inp->self_tail_read_idxs, inp->self_tail_body_read_idxs,
@@ -4336,7 +4402,8 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * kq_mask_override,
-        int64_t n_kv_max) const {
+        int64_t n_kv_max,
+        ggml_tensor * kv_rows_override) const {
     const llm_arch arch = model.arch;
     GGML_ASSERT(v_mla == nullptr);
 
@@ -4352,7 +4419,7 @@ ggml_tensor * llm_graph_context::build_attn(
         kvarn_native_attention,
         kvarn_ctx->native_attention_uses_original_v(il),
         kvarn_ctx->native_rotated_max_query_tokens(il),
-        (uint32_t) q_cur->ne[2],
+        kv_rows_override ? 1u : (uint32_t) q_cur->ne[2],
         (int) q_cur->ne[0]) : llama_kvarn_attention_plan {
             false, GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_AUTO };
     if (use_kvarn && arch == LLM_ARCH_DFLASH && !cparams.causal_attn) {
@@ -4396,6 +4463,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k_tail_written = nullptr;
     ggml_tensor * v_tail_written = nullptr;
     const bool compact_tail = mctx_cur->has_compact_tail();
+    const bool kv_tiered    = !cparams.training && !use_kvarn && mctx_cur->is_kv_tiered(il);
+    bool tier_staged_write  = false;
+    ggml_tensor * tier_wb   = nullptr;
 
     ggml_tensor * k;
     ggml_tensor * v;
@@ -4404,6 +4474,35 @@ ggml_tensor * llm_graph_context::build_attn(
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
         k = k_cur;
         v = v_cur;
+    } else if (kv_tiered) {
+        const auto & k_idxs = inp->get_k_idxs();
+        tier_staged_write = n_tokens > 16 && mctx_cur->can_kv_tier_prefill_stage(il, n_tokens, k_cur, v_cur);
+        if (tier_staged_write) {
+            ggml_tensor * k_written = mctx_cur->cpy_k_kv_tier_stage(ctx0, k_cur, il);
+            if (k_written) {
+                ggml_build_forward_expand(gf, k_written);
+            }
+            ggml_tensor * v_written = mctx_cur->cpy_v_kv_tier_stage(ctx0, v_cur, il);
+            if (v_written) {
+                ggml_build_forward_expand(gf, v_written);
+            }
+            tier_wb = mctx_cur->resolve_kv_tier_writeback_staged(ctx0, k_idxs, k_written, v_written, il);
+            ggml_build_forward_expand(gf, tier_wb);
+        } else {
+            ggml_tensor * slot_k_idxs = mctx_cur->resolve_kv_tier_write(ctx0, k_idxs, il);
+            ggml_tensor * k_written = mctx_cur->cpy_k(ctx0, k_cur, slot_k_idxs, il);
+            if (k_written) {
+                ggml_build_forward_expand(gf, k_written);
+            }
+            ggml_tensor * v_written = mctx_cur->cpy_v(ctx0, v_cur, slot_k_idxs, il);
+            if (v_written) {
+                ggml_build_forward_expand(gf, v_written);
+            }
+            tier_wb = mctx_cur->resolve_kv_tier_writeback(ctx0, k_idxs, slot_k_idxs, k_written, v_written, il);
+            ggml_build_forward_expand(gf, tier_wb);
+        }
+        k = mctx_cur->get_k(ctx0, il);
+        v = mctx_cur->get_v(ctx0, il);
     } else {
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
@@ -4446,9 +4545,19 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     // An explicit selection is in physical cache order, not the per-slice row-list order.
-    ggml_tensor * kv_rows = kq_mask_override ? nullptr : inp->self_attn_mask.rows;
+    ggml_tensor * kv_rows = kv_rows_override ? kv_rows_override : (kq_mask_override ? nullptr : inp->self_attn_mask.rows);
     ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
-    if (kq_mask_override && mctx_cur->get_tail_tokens() > 0) {
+    if (kv_rows_override && mctx_cur->get_tail_tokens() > 0) {
+        // Keep the planner's body/exact exclusion mask live even when QSA
+        // supplies compact row-list selection independently of the ordinary causal mask.
+        ggml_tensor * causal_flat = inp->get_kq_mask();
+        if (causal_flat->ne[1] != kv_rows_override->ne[1] &&
+                causal_flat->ne[1] * causal_flat->ne[3] == kv_rows_override->ne[1]) {
+            causal_flat = ggml_reshape_2d(ctx0, causal_flat, causal_flat->ne[0], kv_rows_override->ne[1]);
+        }
+        kq_mask = ggml_kv_rows_mask(ctx0, kv_rows_override, causal_flat, mctx_cur->get_n_kv());
+        kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], 1, 1, kq_mask->ne[1]);
+    } else if (kq_mask_override && mctx_cur->get_tail_tokens() > 0) {
         // Keep the planner's body/exact exclusion mask live even when QSA
         // supplies selection independently of the ordinary causal mask.
         kq_mask = ggml_add(ctx0, kq_mask_override, inp->get_kq_mask());
@@ -4491,7 +4600,7 @@ ggml_tensor * llm_graph_context::build_attn(
     if (compact_tail && k_cur && v_cur) {
         k_tail_current = prepare_compact_tail_current(ctx0, k_tail, k_cur);
         v_tail_current = prepare_compact_tail_current(ctx0, v_tail, v_cur);
-        if (tail_route != LLAMA_KV_TAIL_ROUTE_NATIVE) {
+        if (tail_route != LLAMA_KV_TAIL_ROUTE_NATIVE || (kv_rows && !use_kvarn)) {
             k_tail = ggml_concat(ctx0, k_tail, k_tail_current, 2);
             v_tail = ggml_concat(ctx0, v_tail, v_tail_current, 2);
             k_tail_current = nullptr;
@@ -4543,7 +4652,18 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * kq_mask_tail = tail_route == LLAMA_KV_TAIL_ROUTE_NONE ? nullptr : inp->get_kq_mask_tail();
     ggml_tensor * kq_b_tail = build_attn_bias_tail(
             kq_b, inp->get_tail_bias_read_idxs(), kq_mask_tail);
-    if (kq_mask_override && kq_mask_tail) {
+    if (kv_rows_override && kq_mask_tail) {
+        GGML_ASSERT(inp->get_tail_bias_read_idxs() != nullptr);
+        ggml_tensor * tail_flat = kq_mask_tail;
+        if (tail_flat->ne[1] != kv_rows_override->ne[1] &&
+                tail_flat->ne[1] * tail_flat->ne[3] == kv_rows_override->ne[1]) {
+            tail_flat = ggml_reshape_2d(ctx0, tail_flat, tail_flat->ne[0], kv_rows_override->ne[1]);
+        }
+        kq_mask_tail = ggml_kv_rows_tail_mask(
+                ctx0, tail_flat, kv_rows_override,
+                inp->get_tail_bias_read_idxs(), mctx_cur->get_n_kv());
+        kq_mask_tail = ggml_reshape_4d(ctx0, kq_mask_tail, kq_mask_tail->ne[0], 1, 1, kq_mask_tail->ne[1]);
+    } else if (kq_mask_override && kq_mask_tail) {
         ggml_tensor * selected = build_attn_bias_tail(
                 kq_mask_override,
                 inp->get_tail_bias_read_idxs(), kq_mask_tail);
@@ -4557,22 +4677,144 @@ ggml_tensor * llm_graph_context::build_attn(
         GGML_ASSERT(compact_tail && !use_kvarn);
         const auto * route = mctx_cur->get_tail_layer_route(il);
         GGML_ASSERT(route);
+        kv_rows = nullptr;
         build_empty_kv_body(ctx0, k_cur ? k_cur : k_tail, v_cur ? v_cur : v_tail,
                 route->body_type_k, route->body_type_v, kq_mask, kq_b,
                 k, v, body_mask, body_bias);
     }
     ggml_tensor * final_tail_op = nullptr;
-    ggml_tensor * cur = build_attn_mha(q, k, v, body_mask, kv_rows, body_bias, nullptr, sinks, v_mla,
-            n_kv_max, kq_scale, il,
-            k_tail, v_tail, kq_mask_tail, kq_b_tail,
-            use_indexed_tail ? tail_read_idxs : nullptr,
-            (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order() : nullptr,
-            (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc() : nullptr,
-            tail_route,
-            kvarn_domain,
-            k_tail_current, v_tail_current,
-            mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * cur = nullptr;
+    if (kv_tiered) {
+        GGML_ASSERT(kv_rows != nullptr && "tiered KV residency requires kv_rows");
+        const int64_t n_res = int64_t(mctx_cur->get_kv_resident_tokens());
+        const int64_t n_q       = q->ne[2];
+        const int64_t n_kv_sel  = kv_rows->ne[0];
+        const bool batched_gather =
+                n_q > 16 &&
+                kv_rows->ne[1] == n_q &&
+                mctx_cur->can_kv_tier_prefill_gather(il) &&
+                (int64_t(mctx_cur->get_n_kv()) > n_res || tier_staged_write);
+        if (batched_gather) {
+            ggml_tensor * k_gather = mctx_cur->get_kv_tier_gather_k(ctx0, il);
+            ggml_tensor * v_gather = mctx_cur->get_kv_tier_gather_v(ctx0, il);
+            const int64_t max_gather_rows = int64_t(mctx_cur->get_kv_tier_max_gather_rows(il));
+            const int64_t gather_n_kv_max = std::min<int64_t>(n_kv_max, max_gather_rows);
+            const int64_t q_chunk = std::max<int64_t>(1, int64_t(mctx_cur->get_kv_tier_gather_chunk(int32_t(n_q), int32_t(n_kv_sel))));
+            if (n_q <= q_chunk) {
+                ggml_tensor * compact_kv_rows = mctx_cur->resolve_kv_tier_prefill_gather(
+                        ctx0, kv_rows, tier_wb, il, tier_staged_write);
+                cur = build_attn_mha(q, k_gather, v_gather, body_mask, compact_kv_rows, body_bias, nullptr, sinks, v_mla,
+                        gather_n_kv_max, kq_scale, il,
+                        k_tail, v_tail, kq_mask_tail, kq_b_tail,
+                        use_indexed_tail ? tail_read_idxs : nullptr,
+                        (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order() : nullptr,
+                        (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc() : nullptr,
+                        tail_route,
+                        kvarn_domain,
+                        k_tail_current, v_tail_current,
+                        mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op,
+                        mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            } else {
+                ggml_tensor * dep = tier_wb;
+                for (int64_t t0 = 0; t0 < n_q; t0 += q_chunk) {
+                    const int64_t tc = std::min(q_chunk, n_q - t0);
+                    ggml_tensor * q_c = ggml_view_4d(
+                            ctx0, q, q->ne[0], q->ne[1], tc, q->ne[3],
+                            q->nb[1], q->nb[2], q->nb[3], size_t(t0) * q->nb[2]);
+                    ggml_tensor * kv_rows_c = ggml_view_2d(
+                            ctx0, kv_rows, kv_rows->ne[0], tc,
+                            kv_rows->nb[1], size_t(t0) * kv_rows->nb[1]);
+                    ggml_tensor * mask_c = body_mask;
+                    if (body_mask) {
+                        if (body_mask->ne[3] == n_q) {
+                            mask_c = ggml_view_4d(
+                                    ctx0, body_mask, body_mask->ne[0], body_mask->ne[1], body_mask->ne[2], tc,
+                                    body_mask->nb[1], body_mask->nb[2], body_mask->nb[3], size_t(t0) * body_mask->nb[3]);
+                        } else if (body_mask->ne[1] == n_q) {
+                            mask_c = ggml_view_4d(
+                                    ctx0, body_mask, body_mask->ne[0], tc, body_mask->ne[2], body_mask->ne[3],
+                                    body_mask->nb[1], body_mask->nb[2], body_mask->nb[3], size_t(t0) * body_mask->nb[1]);
+                        }
+                    }
+                    ggml_tensor * compact_kv_rows_c = mctx_cur->resolve_kv_tier_prefill_gather(
+                            ctx0, kv_rows_c, dep, il, tier_staged_write);
+                    ggml_tensor * cur_c = build_attn_mha(
+                            q_c, k_gather, v_gather, mask_c, compact_kv_rows_c, body_bias, nullptr, sinks, v_mla,
+                            gather_n_kv_max, kq_scale, il,
+                            nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr,
+                            tail_route, kvarn_domain, nullptr, nullptr,
+                            0, false, &final_tail_op,
+                            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+                    dep = cur_c;
+                    cur = cur ? ggml_concat(ctx0, cur, cur_c, 1) : cur_c;
+                }
+            }
+        } else {
+            n_kv_max = std::min<int64_t>(n_kv_max, n_res);
+            const int64_t q_chunk = std::max<int64_t>(1, n_res / std::max<int64_t>(n_kv_sel, 1));
+            if (int64_t(mctx_cur->get_n_kv()) > n_res && n_q > 1 && n_q > q_chunk && kv_rows->ne[1] == n_q) {
+                ggml_tensor * dep = tier_wb;
+                for (int64_t t0 = 0; t0 < n_q; t0 += q_chunk) {
+                    const int64_t tc = std::min(q_chunk, n_q - t0);
+                    ggml_tensor * q_c = ggml_view_4d(
+                            ctx0, q, q->ne[0], q->ne[1], tc, q->ne[3],
+                            q->nb[1], q->nb[2], q->nb[3], size_t(t0) * q->nb[2]);
+                    ggml_tensor * kv_rows_c = ggml_view_2d(
+                            ctx0, kv_rows, kv_rows->ne[0], tc,
+                            kv_rows->nb[1], size_t(t0) * kv_rows->nb[1]);
+                    ggml_tensor * mask_c = body_mask;
+                    if (body_mask) {
+                        if (body_mask->ne[3] == n_q) {
+                            mask_c = ggml_view_4d(
+                                    ctx0, body_mask, body_mask->ne[0], body_mask->ne[1], body_mask->ne[2], tc,
+                                    body_mask->nb[1], body_mask->nb[2], body_mask->nb[3], size_t(t0) * body_mask->nb[3]);
+                        } else if (body_mask->ne[1] == n_q) {
+                            mask_c = ggml_view_4d(
+                                    ctx0, body_mask, body_mask->ne[0], tc, body_mask->ne[2], body_mask->ne[3],
+                                    body_mask->nb[1], body_mask->nb[2], body_mask->nb[3], size_t(t0) * body_mask->nb[1]);
+                        }
+                    }
+                    ggml_tensor * slot_kv_rows_c = mctx_cur->resolve_kv_tier_read(ctx0, kv_rows_c, dep, il);
+                    ggml_tensor * cur_c = build_attn_mha(
+                            q_c, k, v, mask_c, slot_kv_rows_c, body_bias, nullptr, sinks, v_mla,
+                            n_kv_max, kq_scale, il,
+                            nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr,
+                            tail_route, kvarn_domain, nullptr, nullptr,
+                            0, false, &final_tail_op,
+                            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+                    dep = cur_c;
+                    cur = cur ? ggml_concat(ctx0, cur, cur_c, 1) : cur_c;
+                }
+            } else {
+                ggml_tensor * slot_kv_rows = mctx_cur->resolve_kv_tier_read(ctx0, kv_rows, tier_wb, il);
+                cur = build_attn_mha(q, k, v, body_mask, slot_kv_rows, body_bias, nullptr, sinks, v_mla,
+                        n_kv_max, kq_scale, il,
+                        k_tail, v_tail, kq_mask_tail, kq_b_tail,
+                        use_indexed_tail ? tail_read_idxs : nullptr,
+                        (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order() : nullptr,
+                        (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc() : nullptr,
+                        tail_route,
+                        kvarn_domain,
+                        k_tail_current, v_tail_current,
+                        mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op,
+                        mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            }
+        }
+    } else {
+        cur = build_attn_mha(q, k, v, body_mask, kv_rows, body_bias, nullptr, sinks, v_mla,
+                n_kv_max, kq_scale, il,
+                k_tail, v_tail, kq_mask_tail, kq_b_tail,
+                use_indexed_tail ? tail_read_idxs : nullptr,
+                (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order() : nullptr,
+                (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc() : nullptr,
+                tail_route,
+                kvarn_domain,
+                k_tail_current, v_tail_current,
+                mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    }
     if (use_kvarn) {
         llm_flash_attn_ext_set_kvarn_domain(cur, kvarn_domain);
     }
@@ -5729,8 +5971,11 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
 llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
+    const auto * mctx_idx_hyb = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx_cur->get_attn_memory_context());
+    const bool skip_attn_mask = mctx_idx_hyb != nullptr && mctx_idx_hyb->get_idx() != nullptr &&
+            should_skip_qsa_attn_mask(model.arch, hparams, cparams, mctx_cur->get_attn_kv_context(), ubatch);
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn_kv_context());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn_kv_context(), skip_attn_mask);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

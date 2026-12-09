@@ -531,7 +531,16 @@ extern "C" {
         enum ggml_type kv_tail_type;
         const struct llama_kv_tail_config * kv_tail_config; // borrowed only during context creation
         const struct llama_kv_tail_request * kv_tail_request; // model-independent; borrowed during context creation
+
+        // QSA-aware tiered KV residency: max tokens kept resident in VRAM per KV layer (0 = full VRAM residency)
+        uint32_t       kv_resident;
+
+        // CUDA VMM elastic MoE cache (-1 = auto, 0 = off, 1 = on) and reserved VRAM headroom in MiB (0 = platform default)
+        int32_t        moe_cache_elastic;
+        uint32_t       vram_headroom_mib;
     };
+
+#define LLAMA_MOE_CACHE_SIZE_AUTO ((size_t)-1)
 
     struct llama_model_tensor_override {
         const char * pattern;
@@ -711,6 +720,35 @@ extern "C" {
     LLAMA_API void llama_model_save_to_file(
             const struct llama_model * model,
                         const char * path_model);
+
+    // -------------------------------------------------------------------
+    // EXperimental: BEEHIVE shared-weight dedup shelf (single process,
+    // N model contexts, ONE VRAM plane). Each numerically-identical layer
+    // is materialized once; every model that uses it points to that one
+    // tensor. Non-standard, opt-in, use at your own risk.
+    // -------------------------------------------------------------------
+
+    struct llama_dedup_stats {
+        size_t unique_layers;   // layers resident exactly once
+        size_t total_aliases;   // extra refs that reused a resident layer
+        size_t resident_bytes;  // VRAM bytes actually materialized
+        size_t shape_owners;    // tier-2: unique (shape,type) allocation owners
+        size_t semantic_aliases; // tier-3: dtype-crossing reuses (extra beyond Tier-1)
+    };
+
+    LLAMA_API void * llama_dedup_registry_get(void);
+    LLAMA_API void llama_dedup_registry_clear(void);
+    LLAMA_API struct llama_dedup_stats llama_dedup_get_stats(void);
+    LLAMA_API uint64_t llama_dedup_hash_buffer(const void * data, size_t len, uint64_t seed);
+    LLAMA_API uint64_t llama_dedup_dtype_fingerprint(
+        const void * data, size_t len, int type, const long long ne[4]);
+    LLAMA_API void llama_dedup_manifest_set_dir(const char * dir);
+    LLAMA_API void llama_dedup_manifest_load();
+    LLAMA_API void llama_dedup_manifest_flush();
+    LLAMA_API size_t llama_dedup_manifest_count();
+    LLAMA_API int llama_dedup_manifest_persist(
+        const char * name, int type, const long long ne[4], const void * data, size_t len,
+        uint64_t fp);
 
     LLAMA_API void llama_model_free(struct llama_model * model);
 

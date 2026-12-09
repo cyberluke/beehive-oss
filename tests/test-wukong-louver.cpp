@@ -436,18 +436,66 @@ static void test_zero_false_negatives_and_error_accounting() {
             idx_f16.init(cfg_q);
             wukong_louver_build_head_f16(idx_f16, 0, k_f16.data(), N, nullptr, nullptr);
             check_fmt("F16", idx_f16, k_f16_deq.data(), v_f16_deq.data());
+            if (D == 128) {
+                std::vector<float> out_s(D), out_d(D), out_ref(D);
+                wukong_louver_thresh_config tcfg;
+                tcfg.mode = WUKONG_LOUVER_THRESH_RUNNING_MAX;
+                tcfg.logit_drop = 9.21f;
+                wukong_louver_attend_f16(idx_f16, 0, q_unrot.data(), 1, scale, tcfg, k_f16.data(), v_f16.data(), out_s.data());
+                wukong_louver_dense_attend_f16(q_unrot.data(), 1, int(D), scale, k_f16.data(), v_f16.data(), N, out_d.data());
+                wukong_louver_dense_attend_f32(q_unrot.data(), 1, int(D), scale, k_f16_deq.data(), v_f16_deq.data(), N, out_ref.data());
+                double d_sd = 0.0, d_dr = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    d_sd = std::max(d_sd, std::fabs(double(out_s[d]) - double(out_d[d])));
+                    d_dr = std::max(d_dr, std::fabs(double(out_d[d]) - double(out_ref[d])));
+                }
+                CHECK(d_sd < 5e-3);
+                CHECK(d_dr < 1e-5);
+            }
         }
         {
             wukong_louver_index idx_q8;
             idx_q8.init(cfg_q);
             wukong_louver_build_head_q8_0(idx_q8, 0, k_q8.data(), q8_row, N, nullptr, nullptr);
             check_fmt("Q8_0", idx_q8, k_q8_deq.data(), v_q8_deq.data());
+            if (D == 128) {
+                std::vector<float> out_s(D), out_d(D), out_ref(D);
+                wukong_louver_thresh_config tcfg;
+                tcfg.mode = WUKONG_LOUVER_THRESH_RUNNING_MAX;
+                tcfg.logit_drop = 9.21f;
+                wukong_louver_attend_q8_0(idx_q8, 0, q_unrot.data(), 1, scale, tcfg, k_q8.data(), v_q8.data(), q8_row, q8_row, out_s.data());
+                wukong_louver_dense_attend_q8_0(q_unrot.data(), 1, int(D), scale, k_q8.data(), v_q8.data(), q8_row, q8_row, N, out_d.data());
+                wukong_louver_dense_attend_f32(q_unrot.data(), 1, int(D), scale, k_q8_deq.data(), v_q8_deq.data(), N, out_ref.data());
+                double d_sd = 0.0, d_dr = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    d_sd = std::max(d_sd, std::fabs(double(out_s[d]) - double(out_d[d])));
+                    d_dr = std::max(d_dr, std::fabs(double(out_d[d]) - double(out_ref[d])));
+                }
+                CHECK(d_sd < 5e-3);
+                CHECK(d_dr < 1e-5);
+            }
         }
         {
             wukong_louver_index idx_q4;
             idx_q4.init(cfg_q);
             wukong_louver_build_head_q4_0(idx_q4, 0, k_q4.data(), q4_row, N, nullptr, nullptr);
             check_fmt("Q4_0", idx_q4, k_q4_deq.data(), v_q4_deq.data());
+            if (D == 128) {
+                std::vector<float> out_s(D), out_d(D), out_ref(D);
+                wukong_louver_thresh_config tcfg;
+                tcfg.mode = WUKONG_LOUVER_THRESH_RUNNING_MAX;
+                tcfg.logit_drop = 9.21f;
+                wukong_louver_attend_q4_0(idx_q4, 0, q_unrot.data(), 1, scale, tcfg, k_q4.data(), v_q4.data(), q4_row, q4_row, out_s.data());
+                wukong_louver_dense_attend_q4_0(q_unrot.data(), 1, int(D), scale, k_q4.data(), v_q4.data(), q4_row, q4_row, N, out_d.data());
+                wukong_louver_dense_attend_f32(q_unrot.data(), 1, int(D), scale, k_q4_deq.data(), v_q4_deq.data(), N, out_ref.data());
+                double d_sd = 0.0, d_dr = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    d_sd = std::max(d_sd, std::fabs(double(out_s[d]) - double(out_d[d])));
+                    d_dr = std::max(d_dr, std::fabs(double(out_d[d]) - double(out_ref[d])));
+                }
+                CHECK(d_sd < 5e-3);
+                CHECK(d_dr < 1e-5);
+            }
         }
 
         // 2c. KVarN4 rotated keys (analytical eps_q AND measured eps_q)
@@ -733,9 +781,9 @@ static void test_lifecycle_and_hybrid_gating() {
 // ============================================================================
 
 static void bench_crossover_latency() {
-    std::printf("[5/5] Latency crossover benchmark (D=128, B=32, GQA=4, 128-bit SIMD)...\n");
-    std::printf("      %8s | %9s | %9s %9s %9s | %9s %9s | %7s\n",
-                "n_kv", "idx_ms", "dense_f16", "louver_f16", "speedup", "dense_kv4", "louver_kv4", "scan%");
+    std::printf("[5/5] Latency crossover benchmark (D=128, B=32, GQA=4)...\n");
+    std::printf("      %8s | %9s | %9s %10s %9s | %9s %10s %9s | %7s\n",
+                "n_kv", "idx_ms", "dense_f16", "louver_f16", "f16_spdup", "dense_kv4", "louver_kv4", "kv4_spdup", "scan%");
 
     const uint32_t D   = 128;
     const uint32_t GQA = 4;
@@ -818,9 +866,9 @@ static void bench_crossover_latency() {
                 N, nullptr, nullptr, 0, out.data(), nullptr, &st);
         });
 
-        std::printf("      %8u | %7.2fms | %7.1fus %8.1fus %8.2fx | %7.1fus %8.1fus | %6.1f%%\n",
+        std::printf("      %8u | %7.2fms | %7.1fus %8.1fus %8.2fx | %7.1fus %8.1fus %8.2fx | %6.1f%%\n",
                     N, idx_ms, df16_us, lf16_us, df16_us / std::max(1.0, lf16_us),
-                    dkv4_us, lkv4_us, st.scan_fraction() * 100.0);
+                    dkv4_us, lkv4_us, dkv4_us / std::max(1.0, lkv4_us), st.scan_fraction() * 100.0);
     }
 }
 

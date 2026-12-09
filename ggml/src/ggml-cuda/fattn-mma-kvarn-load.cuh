@@ -129,7 +129,20 @@ ggml_cuda_fattn_kvarn_resolve_token(
     int stage_pos;
     int record_group;
 
-    if (desc.swa || desc.read_indirect) {
+    if (desc.kv_rows != nullptr) {
+        const int32_t cell = desc.kv_rows[token];
+        if (cell < 0) {
+            return out;
+        }
+        group = cell / GGML_CUDA_FATTN_KVARN_DIM;
+        pos   = cell - group * GGML_CUDA_FATTN_KVARN_DIM;
+        from_stage = ggml_cuda_fattn_kvarn_group_from_stage(desc, group);
+        from_record = ggml_cuda_fattn_kvarn_group_from_record(desc, group);
+        const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
+        stage_pos = stage_base + (group == 0 ? pos :
+            GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+        record_group = desc.stream * desc.groups_per_stream + group;
+    } else if (desc.swa || desc.read_indirect) {
         const int64_t encoded = desc.indices[token];
         if (encoded == -1) {
             return out;
@@ -213,7 +226,20 @@ static __device__ __forceinline__ float ggml_cuda_fattn_kvarn_load_rotated(
     int stage_pos;
     int record_group;
 
-    if (desc.swa || desc.read_indirect) {
+    if (desc.kv_rows != nullptr) {
+        const int32_t cell = desc.kv_rows[token];
+        if (cell < 0) {
+            return 0.0f;
+        }
+        group = cell / GGML_CUDA_FATTN_KVARN_DIM;
+        pos   = cell - group * GGML_CUDA_FATTN_KVARN_DIM;
+        from_stage = ggml_cuda_fattn_kvarn_group_from_stage(desc, group);
+        from_record = ggml_cuda_fattn_kvarn_group_from_record(desc, group);
+        const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
+        stage_pos = stage_base + (group == 0 ? pos :
+            GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+        record_group = desc.stream * desc.groups_per_stream + group;
+    } else if (desc.swa || desc.read_indirect) {
         const int64_t encoded = desc.indices[token];
         if (encoded == -1) {
             return 0.0f;

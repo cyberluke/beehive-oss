@@ -1268,14 +1268,9 @@ static __global__ void mul_mat_q(
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
         int       zt = tmp2.y;
-#if defined(GGML_USE_HIP)
-        // Row tiles innermost for MoE, see launch_mul_mat_q.
+        // Row tiles innermost for MoE (consecutive blockIdx.x per expert/column tile), see launch_mul_mat_q.
         const int jt = ids_dst ? blockIdx.y : blockIdx.x;
         const int it = ids_dst ? blockIdx.x : blockIdx.y;
-#else
-        const int jt = blockIdx.x;
-        const int it = blockIdx.y;
-#endif // defined(GGML_USE_HIP)
 
         // Defaults for regular matrix multiplication:
         int col_low        = jt*J;
@@ -1686,14 +1681,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
     const int ntzw  = args.nchannels_y * args.nsamples_y;
-#if defined(GGML_USE_HIP)
     // For MoE the column tiles are tied to experts, so the column-innermost order does not improve the reuse of x in L2.
-    // It also groups blocks with very different runtimes which schedules poorly on AMD GPUs, see #31599.
-    // Therefore the row tiles are innermost for MoE. The column-innermost order is kept for dense multiplication.
+    // It also groups blocks with very different runtimes and misses L2 y-tile reuse across row tiles of the same expert.
+    // Therefore the row tiles are innermost for MoE (consecutive blockIdx.x per expert/column tile).
     const bool rows_innermost = args.ids_dst != nullptr;
-#else
-    constexpr bool rows_innermost = false;
-#endif // defined(GGML_USE_HIP)
     const dim3 block_nums_xy_tiling = rows_innermost ? dim3(nti, args.ntj, ntzw) : dim3(args.ntj, nti, ntzw);
 
     GGML_ASSERT(args.ids_dst || args.nchannels_y % args.nchannels_x == 0);
@@ -1731,13 +1722,16 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
     // Use tiling when Stream-K is unlikely to improve performance:
     // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
-    // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
-    const bool force_tiling = multi_block_cu &&
-        (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
-         k_chunks <= config.occupancy * tiles_nwaves);
+    // On NVIDIA, skip Stream-K/fixup whenever wave efficiency >= 90% or ntiles_dst >= 2 * stream_k_blocks.
+    // With few K chunks per tile on AMD, the extra parallelism of Stream-K is not needed.
+    const bool grid_y_ok = (rows_innermost ? args.ntj : nti) <= 65535;
+    const bool force_tiling = grid_y_ok &&
+        ((multi_block_cu && (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+                             k_chunks <= config.occupancy * tiles_nwaves)) ||
+         (GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks)));
 
     if (force_tiling) {
-        GGML_ASSERT(nti <= 65535);
+        GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535);
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,

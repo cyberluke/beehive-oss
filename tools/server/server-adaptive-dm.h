@@ -11,6 +11,7 @@
 static constexpr int SERVER_ADAPTIVE_DM_PROFIT_POSITIONS  = 128;
 static constexpr int SERVER_ADAPTIVE_DM_PROFIT_DEPTHS     = SERVER_ADAPTIVE_DM_PROFIT_POSITIONS + 1;
 static constexpr int SERVER_ADAPTIVE_DM_PROFIT_CANDIDATES = SERVER_ADAPTIVE_DM_PROFIT_DEPTHS + 1;
+static constexpr int SERVER_ADAPTIVE_DM_WIDE_VERIFY_MAX_N = 64;
 
 static inline int server_adaptive_dm_probe_n_max(int base_n_max, float probe_fraction) {
     if (base_n_max <= 0) {
@@ -261,10 +262,18 @@ struct server_adaptive_dm_state {
     static constexpr int PROFIT_POSITIONS = SERVER_ADAPTIVE_DM_PROFIT_POSITIONS;
     static constexpr int PROFIT_DEPTHS = SERVER_ADAPTIVE_DM_PROFIT_DEPTHS;
     static constexpr int PROFIT_CANDIDATES = SERVER_ADAPTIVE_DM_PROFIT_CANDIDATES;
+    static constexpr int WIDE_VERIFY_MAX_N = SERVER_ADAPTIVE_DM_WIDE_VERIFY_MAX_N;
 
     int32_t adaptive_n_max  = -1;
 
     bool    dm_adaptive       = true;
+    bool    dm_gate_only      = false;
+    int32_t dm_rs_rollback_limit = 0;
+    bool    dm_rollback_always_checkpoints = false;
+    float   dm_checkpoint_penalty_ms = 0.0f;
+    float   dm_rollback_penalty_ms   = 0.0f;
+    int32_t dm_checkpoint_penalty_samples = 0;
+    int32_t dm_rollback_penalty_samples   = 0;
     int32_t dm_off_dwell      = 8;
     int32_t dm_probe_interval = 16;
     float   dm_probe_fraction = 0.25f;
@@ -346,6 +355,14 @@ struct server_adaptive_dm_state {
     double  profit_request_baseline_start_cycle_ms = 0.0;
     int32_t profit_request_depth_start_samples[PROFIT_DEPTHS] = {};
     double  profit_request_depth_start_output_tokens[PROFIT_DEPTHS] = {};
+    float   profit_verify_base_ms  = 0.0f;
+    float   profit_verify_slope_ms = 0.0f;
+    int32_t profit_verify_calib_samples = 0;
+    double  verify_reg_w   = 0.0;
+    double  verify_reg_wx  = 0.0;
+    double  verify_reg_wy  = 0.0;
+    double  verify_reg_wxx = 0.0;
+    double  verify_reg_wxy = 0.0;
     double  profit_request_depth_start_cycle_ms[PROFIT_DEPTHS] = {};
 
     void configure(const common_params_speculative & spec) {
@@ -455,6 +472,18 @@ struct server_adaptive_dm_state {
         profit_baseline = profit_depth_stats{};
         profit_key = profit_config_key{};
         profit_has_key = false;
+        dm_checkpoint_penalty_ms = 0.0f;
+        dm_rollback_penalty_ms = 0.0f;
+        dm_checkpoint_penalty_samples = 0;
+        dm_rollback_penalty_samples = 0;
+        profit_verify_base_ms = 0.0f;
+        profit_verify_slope_ms = 0.0f;
+        profit_verify_calib_samples = 0;
+        verify_reg_w = 0.0;
+        verify_reg_wx = 0.0;
+        verify_reg_wy = 0.0;
+        verify_reg_wxx = 0.0;
+        verify_reg_wxy = 0.0;
         profit_epoch++;
         reset_request_profit_state();
         profit_mark_request_measurement_boundary(false);
@@ -1226,6 +1255,91 @@ struct server_adaptive_dm_state {
         }
     }
 
+    void observe_rollback_cost(bool used_checkpoint, float cost_ms) {
+        if (!std::isfinite(cost_ms) || cost_ms <= 0.0f) {
+            return;
+        }
+        if (used_checkpoint) {
+            server_adaptive_dm_ewma_init_or_update(
+                    dm_checkpoint_penalty_ms, cost_ms, dm_profit_ewma_alpha, dm_checkpoint_penalty_samples);
+            dm_checkpoint_penalty_samples++;
+        } else {
+            server_adaptive_dm_ewma_init_or_update(
+                    dm_rollback_penalty_ms, cost_ms, dm_profit_ewma_alpha, dm_rollback_penalty_samples);
+            dm_rollback_penalty_samples++;
+        }
+    }
+
+    void update_verify_regression(int n_tokens_x, float observed_verify_ms) {
+        if (!std::isfinite(observed_verify_ms) || observed_verify_ms <= 0.0f) {
+            return;
+        }
+        const double x = (double) std::clamp(n_tokens_x, 0, WIDE_VERIFY_MAX_N);
+        const double y = (double) observed_verify_ms;
+        const double g = 1.0 - (double) std::clamp(dm_profit_ewma_alpha, 0.01f, 0.5f);
+        verify_reg_w   = g * verify_reg_w   + 1.0;
+        verify_reg_wx  = g * verify_reg_wx  + x;
+        verify_reg_wy  = g * verify_reg_wy  + y;
+        verify_reg_wxx = g * verify_reg_wxx + x * x;
+        verify_reg_wxy = g * verify_reg_wxy + x * y;
+        profit_verify_calib_samples++;
+
+        if (verify_reg_w <= 0.0) {
+            return;
+        }
+        const double mean_x = verify_reg_wx / verify_reg_w;
+        const double mean_y = verify_reg_wy / verify_reg_w;
+        const double var_x  = verify_reg_wxx / verify_reg_w - mean_x * mean_x;
+        const double cov_xy = verify_reg_wxy / verify_reg_w - mean_x * mean_y;
+        if (verify_reg_w >= 1.5 && var_x > 1e-3) {
+            const double slope = std::max(0.0, cov_xy / var_x);
+            const double base  = std::max(0.001, mean_y - slope * mean_x);
+            profit_verify_slope_ms = (float) slope;
+            profit_verify_base_ms  = (float) base;
+        } else if (n_tokens_x == 0 || profit_verify_base_ms <= 0.0f) {
+            profit_verify_base_ms = (float) std::max(0.001, mean_y);
+        }
+    }
+
+    float estimate_verify_ms(int n, const profit_depth_stats * fallback_ref = nullptr, int ref_depth = 0) const {
+        const int clamped_n = std::clamp(n, 0, WIDE_VERIFY_MAX_N);
+        if (profit_verify_calib_samples > 0 && profit_verify_base_ms > 0.0f) {
+            return std::max(0.0f, profit_verify_base_ms + profit_verify_slope_ms * (float) clamped_n);
+        }
+        if (fallback_ref && fallback_ref->verify_ms > 0.0f) {
+            if (ref_depth > 0 && profit_baseline_ready() && profit_baseline.verify_ms > 0.0f) {
+                const float slope = std::max(0.0f, (fallback_ref->verify_ms - profit_baseline.verify_ms) / (float) ref_depth);
+                return std::max(0.0f, profit_baseline.verify_ms + slope * (float) clamped_n);
+            }
+            return fallback_ref->verify_ms;
+        }
+        return 0.0f;
+    }
+
+    float estimate_rollback_penalty_ms(int n, const profit_depth_stats & ref) const {
+        if (n <= 0) {
+            return 0.0f;
+        }
+        float p_all = 1.0f;
+        if (n <= PROFIT_POSITIONS && profit_pos_samples[n - 1] >= dm_profit_min_samples &&
+                std::isfinite(profit_pos_accept_ewma[n - 1])) {
+            p_all = std::clamp(profit_pos_accept_ewma[n - 1], 0.0f, 1.0f);
+        } else if (ref.actual_draft_tokens > 0.0f) {
+            const float acc_rate = std::clamp((ref.output_tokens - 1.0f) / ref.actual_draft_tokens, 0.0f, 1.0f);
+            p_all = std::pow(acc_rate, (float) n);
+        }
+        const float p_mismatch = std::clamp(1.0f - p_all, 0.0f, 1.0f);
+        const bool needs_ckpt = dm_rollback_always_checkpoints ||
+                (dm_rs_rollback_limit > 0 && n > dm_rs_rollback_limit);
+        const float rb_pen = dm_rollback_penalty_ms > 0.0f
+                ? dm_rollback_penalty_ms * p_mismatch
+                : ref.accept_ms;
+        const float ckpt_pen = (needs_ckpt && dm_checkpoint_penalty_ms > 0.0f)
+                ? dm_checkpoint_penalty_ms * (0.35f + 0.65f * p_mismatch)
+                : 0.0f;
+        return rb_pen + ckpt_pen;
+    }
+
     void observe_profit_timing(
             int requested_n_max,
             int actual_n_draft,
@@ -1277,8 +1391,15 @@ struct server_adaptive_dm_state {
         if (requested_n_max <= 0) {
             profit_cycles_since_baseline = 0;
             profit_baseline_probe_pending = false;
+            const float baseline_verify_ms = verify_ms > 0.0f ? verify_ms : cycle_ms;
+            update_verify_regression(0, baseline_verify_ms);
         } else if (profit_baseline_ready()) {
             profit_cycles_since_baseline++;
+            if (verify_ms > 0.0f) {
+                update_verify_regression(actual_n_draft, verify_ms);
+            }
+        } else if (verify_ms > 0.0f) {
+            update_verify_regression(actual_n_draft, verify_ms);
         }
     }
 
@@ -1556,8 +1677,12 @@ struct server_adaptive_dm_state {
                             n, dm_profit_min_samples, &positions_ready);
                     if (positions_ready) {
                         const profit_depth_stats & ref = profit_depth[ref_depth];
-                        const float draft_per_token = ref.draft_ms / (float) ref_depth;
-                        const float est_cycle_ms = (float) n * draft_per_token + ref.verify_ms + ref.accept_ms;
+                        const float est_draft_ms = dm_gate_only
+                            ? (n > 0 ? ref.draft_ms : 0.0f)
+                            : ((float) n * (ref.draft_ms / (float) ref_depth));
+                        const float est_verify_ms = estimate_verify_ms(n, &ref, ref_depth);
+                        const float est_penalty_ms = estimate_rollback_penalty_ms(n, ref);
+                        const float est_cycle_ms = est_draft_ms + est_verify_ms + est_penalty_ms;
                         if (est_cycle_ms > 0.0f) {
                             ready[i]     = true;
                             estimated[i] = true;
@@ -1602,8 +1727,12 @@ struct server_adaptive_dm_state {
                         current_n, dm_profit_min_samples, &pos_ready);
                 if (pos_ready) {
                     const profit_depth_stats & ref = profit_depth[ref_depth];
-                    const float draft_per_token = ref.draft_ms / (float) ref_depth;
-                    const float est_cycle = (float) current_n * draft_per_token + ref.verify_ms + ref.accept_ms;
+                    const float est_draft_ms = dm_gate_only
+                        ? (current_n > 0 ? ref.draft_ms : 0.0f)
+                        : ((float) current_n * (ref.draft_ms / (float) ref_depth));
+                    const float est_verify_ms = estimate_verify_ms(current_n, &ref, ref_depth);
+                    const float est_penalty_ms = estimate_rollback_penalty_ms(current_n, ref);
+                    const float est_cycle = est_draft_ms + est_verify_ms + est_penalty_ms;
                     if (est_cycle > 0.0f) {
                         current_ready = true;
                         current_score = server_adaptive_dm_score(1.0f + ea, est_cycle);

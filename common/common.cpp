@@ -399,6 +399,18 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 //
 
 
+static bool cpu_mask_requests_non_p_core(const bool (&cpumask)[GGML_MAX_N_THREADS], const struct ggml_topology_snapshot * snap) {
+    if (!snap || snap->policy != GGML_CPU_ARCH_POLICY_HETEROGENEOUS_HYBRID || snap->p_cores_logical <= 0) {
+        return false;
+    }
+    for (int32_t i = 0; i < GGML_MAX_N_THREADS && i < GGML_TOPO_MAX_PUS; ++i) {
+        if (cpumask[i] && !ggml_topology_cpuset_isset(&snap->p_core_mask, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model) {
     int32_t n_set = 0;
 
@@ -411,6 +423,27 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
         }
     }
 
+    const struct ggml_topology_snapshot * snap = ggml_topology_get_snapshot();
+    if (!cpuparams.mask_valid &&
+        common_p_core_pinning_enabled() &&
+        snap &&
+        snap->policy == GGML_CPU_ARCH_POLICY_HETEROGENEOUS_HYBRID &&
+        snap->p_cores_logical > 0) {
+        struct ggml_topology_cpuset base_mask;
+        ggml_topology_cpuset_and(&base_mask, &snap->allowed_mask, &snap->inherited_mask);
+        if (ggml_topology_cpuset_count(&base_mask) == 0) {
+            base_mask = snap->allowed_mask;
+        }
+        struct ggml_topology_cpuset eff_p;
+        ggml_topology_cpuset_and(&eff_p, &base_mask, &snap->p_core_mask);
+        if (ggml_topology_cpuset_count(&eff_p) > 0) {
+            for (int32_t i = 0; i < GGML_MAX_N_THREADS && i < GGML_TOPO_MAX_PUS; ++i) {
+                cpuparams.cpumask[i] = ggml_topology_cpuset_isset(&eff_p, i);
+            }
+            cpuparams.mask_valid = true;
+        }
+    }
+
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (cpuparams.cpumask[i]) {
             n_set++;
@@ -419,17 +452,8 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
 
     if (cpuparams.mask_valid) {
         const auto topo = llama_cpu_get_topology_info();
-        if (topo.pinned_to_p_cores && topo.p_core_mask != 0) {
-            bool requests_non_p_core = false;
-            for (int32_t i = 0; i < 64 && i < GGML_MAX_N_THREADS; ++i) {
-                if (cpuparams.cpumask[i] && ((topo.p_core_mask & (1ULL << i)) == 0)) {
-                    requests_non_p_core = true;
-                    break;
-                }
-            }
-            if (requests_non_p_core) {
-                llama_cpu_restore_process_affinity();
-            }
+        if (topo.pinned_to_p_cores && cpu_mask_requests_non_p_core(cpuparams.cpumask, snap)) {
+            llama_cpu_restore_process_affinity();
         }
     }
 
@@ -2082,6 +2106,16 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     GGML_ASSERT(!threadpool_batch);
 
     COM_INF("llama threadpool init, n_threads = %d\n", (int) params.cpuparams.n_threads);
+
+    // If CLI parsing ran before llama_backend_init(), restore process affinity now
+    // when an explicit --cpu-mask / --cpu-range targets any non-P-core on a hybrid CPU.
+    const struct ggml_topology_snapshot * snap = ggml_topology_get_snapshot();
+    const bool need_non_p =
+        (params.cpuparams.mask_valid       && cpu_mask_requests_non_p_core(params.cpuparams.cpumask, snap)) ||
+        (params.cpuparams_batch.mask_valid && cpu_mask_requests_non_p_core(params.cpuparams_batch.cpumask, snap));
+    if (need_non_p && llama_cpu_get_topology_info().pinned_to_p_cores) {
+        llama_cpu_restore_process_affinity();
+    }
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {

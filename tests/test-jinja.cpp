@@ -3036,6 +3036,25 @@ static void test_caps(testing & t) {
         t.assert_true("supports string content", caps.supports_string_content);
         t.assert_true("supports typed content", caps.supports_typed_content);
     });
+
+    t.test("reasoning_effort off with enable_thinking conflict", [](testing & t) {
+        auto caps = get_caps(
+            "{%- if reasoning_effort is defined and reasoning_effort not in ('low', 'high', 'off') -%}"
+            "{{ raise_exception('unsupported') }}"
+            "{%- endif -%}"
+            "{%- if enable_thinking is defined and enable_thinking and reasoning_effort == 'off' -%}"
+            "{{ raise_exception('conflict') }}"
+            "{%- endif -%}"
+            "effort={{ reasoning_effort | default('high') }}"
+        );
+        t.assert_true("supports_reasoning_effort", caps.supports_reasoning_effort);
+        t.assert_true("off in levels", std::find(caps.reasoning_effort_levels.begin(), caps.reasoning_effort_levels.end(), "off") != caps.reasoning_effort_levels.end());
+        t.assert_true("low in levels", std::find(caps.reasoning_effort_levels.begin(), caps.reasoning_effort_levels.end(), "low") != caps.reasoning_effort_levels.end());
+        t.assert_true("high in levels", std::find(caps.reasoning_effort_levels.begin(), caps.reasoning_effort_levels.end(), "high") != caps.reasoning_effort_levels.end());
+        t.assert_true("off not in rejected", std::find(caps.reasoning_effort_rejected.begin(), caps.reasoning_effort_rejected.end(), "off") == caps.reasoning_effort_rejected.end());
+        t.assert_true("none not in rejected", std::find(caps.reasoning_effort_rejected.begin(), caps.reasoning_effort_rejected.end(), "none") == caps.reasoning_effort_rejected.end());
+        t.assert_true("medium in rejected", std::find(caps.reasoning_effort_rejected.begin(), caps.reasoning_effort_rejected.end(), "medium") != caps.reasoning_effort_rejected.end());
+    });
 }
 
 static void test_string_parts(testing & t) {

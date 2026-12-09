@@ -22,6 +22,8 @@
 #    include <sys/stat.h>
 #endif
 
+extern "C" int ggml_cpu_has_avx_vnni_int8(void);
+
 namespace {
 
 const char * feature_name() {
@@ -157,9 +159,10 @@ int ggml_wukong_cpu_q8_0_blocklen(void) {
         case GGML_WUKONG_CPU_MODE_OFF:
             return 0;
         case GGML_WUKONG_CPU_MODE_REPACK4X4:
+            return 4;
         case GGML_WUKONG_CPU_MODE_AUTO:
         default:
-            return 4;
+            return ggml_cpu_has_avx_vnni_int8() ? 8 : 4;
         case GGML_WUKONG_CPU_MODE_REPACK4X8:
             return 8;
         case GGML_WUKONG_CPU_MODE_BDVER2_ASM4X4:
@@ -193,12 +196,12 @@ void ggml_wukong_cpu_q8_0_dispatch_note(const char * note, const char * kernel) 
     }
     logged = true;
 
-    GGML_LOG_INFO("wukong-cpu: %s | kernel=%s avx=%d avx2=%d fma=%d fma4=%d f16c=%d xop=%d avx_vnni=%d avx512=%d stats=%d\n",
+    GGML_LOG_INFO("wukong-cpu: %s | kernel=%s avx=%d avx2=%d fma=%d fma4=%d f16c=%d xop=%d avx_vnni=%d avxvnniint8=%d avx512=%d stats=%d\n",
                   note != nullptr ? note : "q8_0 dispatch",
                   kernel != nullptr ? kernel : "native-gguf",
                   ggml_cpu_has_avx(), ggml_cpu_has_avx2(), ggml_cpu_has_fma(),
                   ggml_cpu_has_fma4(), ggml_cpu_has_f16c(), ggml_cpu_has_xop(),
-                  ggml_cpu_has_avx_vnni(), ggml_cpu_has_avx512(),
+                  ggml_cpu_has_avx_vnni(), ggml_cpu_has_avx_vnni_int8(), ggml_cpu_has_avx512(),
                   ggml_wukong_cpu_stats_enabled);
 }
 
@@ -317,7 +320,8 @@ std::string autotune_build_prefix(const char * workload_key) {
             (snap->isa.xop     ? (1u << 5) : 0) |
             (snap->isa.f16c    ? (1u << 6) : 0) |
             (snap->isa.avx512f ? (1u << 7) : 0) |
-            (snap->isa.avx_vnni? (1u << 8) : 0);
+            (snap->isa.avx_vnni? (1u << 8) : 0) |
+            (ggml_cpu_has_avx_vnni_int8() ? (1u << 9) : 0);
     }
     char comp[96];
 #if defined(_MSC_VER)

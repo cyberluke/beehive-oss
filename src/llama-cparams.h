@@ -55,9 +55,17 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    bool logits_all_flag = false;
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    int32_t  moe_cache_elastic = -1;
+    uint32_t vram_headroom_mib =
+#ifdef _WIN32
+        1280u;
+#else
+        512u;
+#endif
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
@@ -79,6 +87,7 @@ struct llama_cparams {
     bool      kv_tail_native_exact_swa = false;
     uint32_t  kv_tail_rollback_tokens = 0;
     ggml_type kv_tail_type   = GGML_TYPE_COUNT;
+    uint32_t  kv_resident    = 0;
 
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;

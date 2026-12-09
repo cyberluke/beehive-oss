@@ -593,10 +593,10 @@ caps caps_get(jinja::program & prog) {
     if (result.supports_reasoning_effort) {
         JJ_DEBUG("%s\n", ">>> Running capability check: reasoning effort levels");
 
-        static const std::vector<std::string> candidates = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+        static const std::vector<std::string> candidates = { "none", "off", "minimal", "low", "medium", "high", "xhigh", "max" };
 
         // renders a single user turn with the given effort, nothing when the template raises
-        const auto render = [&](const std::string & effort) {
+        const auto render = [&](const std::string & effort, bool enable_thinking) {
             std::optional<std::string> rendered;
             caps_try_execute(
                 prog,
@@ -610,7 +610,7 @@ caps caps_get(jinja::program & prog) {
                     });
                 },
                 [&](context & ctx) {
-                    ctx.set_val("enable_thinking", mk_val<value_bool>(true));
+                    ctx.set_val("enable_thinking", mk_val<value_bool>(enable_thinking));
                     caps_apply_reasoning_effort(ctx, effort);
                 },
                 nullptr, // tools_fn
@@ -625,20 +625,39 @@ caps caps_get(jinja::program & prog) {
 
         // an unknown level shows the render of the template fallback, a level that renders the same is not honored
         // levels sharing a render are aliases and the highest one is kept
-        const auto unknown = render("REASONING_EFFORT_UNKNOWN");
+        const auto unknown_on = render("REASONING_EFFORT_UNKNOWN", true);
+        std::optional<std::optional<std::string>> unknown_off;
         std::vector<std::string> renders;
         std::vector<std::string> rejected;
         for (const auto & level : candidates) {
-            const auto rendered = render(level);
-            if (!rendered) {
-                // "none" also turns thinking off, so the server does not answer it with an error
-                if (level != "none") {
-                    rejected.push_back(level);
+            const bool is_disable_level = (level == "none" || level == "off");
+            auto rendered = render(level, true);
+            if (is_disable_level && (!rendered || rendered == unknown_on)) {
+                // Templates like Qwen4 reject enable_thinking=true with reasoning_effort="off"
+                // or only inspect "off"/"none" when enable_thinking=false. Re-probe with
+                // enable_thinking=false against a matching unknown baseline.
+                if (!unknown_off) {
+                    unknown_off = render("REASONING_EFFORT_UNKNOWN", false);
                 }
-                continue;
-            }
-            if (rendered == unknown) {
-                continue;
+                const auto rendered_off = render(level, false);
+                if (rendered_off && rendered_off != *unknown_off) {
+                    rendered = rendered_off;
+                } else if (!rendered) {
+                    // "none" and "off" turn thinking off, so the server does not answer them with an error
+                    continue;
+                } else {
+                    continue;
+                }
+            } else {
+                if (!rendered) {
+                    if (!is_disable_level) {
+                        rejected.push_back(level);
+                    }
+                    continue;
+                }
+                if (rendered == unknown_on) {
+                    continue;
+                }
             }
             const auto it = std::find(renders.begin(), renders.end(), *rendered);
             if (it != renders.end()) {

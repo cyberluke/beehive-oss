@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import inspect
 import json
 
 from pathlib import Path
@@ -890,6 +892,37 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
+@contextmanager
+def _tokenizers_backend_fallback():
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    orig_attr = inspect.getattr_static(AutoTokenizer, "from_pretrained")
+    orig_from_pretrained = AutoTokenizer.from_pretrained
+
+    def _from_pretrained_with_fallback(pretrained_model_name_or_path, *inputs, **kwargs):
+        try:
+            return orig_from_pretrained(pretrained_model_name_or_path, *inputs, **kwargs)
+        except ValueError as err:
+            if "TokenizersBackend" not in str(err):
+                raise
+            model_dir = Path(pretrained_model_name_or_path)
+            if not (model_dir / "tokenizer.json").is_file():
+                raise
+            logger.warning(
+                "gguf: TokenizersBackend is not registered in transformers; "
+                "falling back to PreTrainedTokenizerFast for %s",
+                model_dir,
+            )
+            fast_kwargs = {k: v for k, v in kwargs.items() if k != "trust_remote_code"}
+            return PreTrainedTokenizerFast.from_pretrained(pretrained_model_name_or_path, *inputs, **fast_kwargs)
+
+    AutoTokenizer.from_pretrained = _from_pretrained_with_fallback  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        AutoTokenizer.from_pretrained = orig_attr
+
+
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
@@ -897,6 +930,7 @@ class DFlashModel(Qwen3Model):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._vocab_target_cls: type[ModelBase] | None = None
         self._target_is_inkling2 = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
@@ -910,6 +944,13 @@ class DFlashModel(Qwen3Model):
                 self._target_n_visits = target_hparams["num_hidden_layers"]
                 if (loop := target_hparams.get("loop_config")) is not None:
                     self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        target_cls = getattr(self, "_vocab_target_cls", None)
+        target_fn = getattr(target_cls, "get_vocab_base_pre", None) if target_cls is not None else None
+        if target_cls is not None and target_cls is not type(self) and target_fn is not None and target_fn is not TextModel.get_vocab_base_pre:
+            return target_fn(self, tokenizer)  # ty: ignore[missing-attribute]
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_vocab(self):
         if self.target_model_dir is None:
@@ -929,14 +970,19 @@ class DFlashModel(Qwen3Model):
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
-        else:
-            super().set_vocab()
-
-        self.dir_model = original_dir
+        try:
+            if target_cls is not type(self):
+                if target_arch == "NemotronHForCausalLM":
+                    setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                self._vocab_target_cls = target_cls
+                with _tokenizers_backend_fallback():
+                    target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                with _tokenizers_backend_fallback():
+                    super().set_vocab()
+        finally:
+            self._vocab_target_cls = None
+            self.dir_model = original_dir
 
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:

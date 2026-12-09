@@ -5,8 +5,10 @@
 #include "server-queue.h"
 
 #include "json.h"
+#include "ggml-backend.h"
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -81,6 +83,7 @@ struct server_context {
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
+    std::map<ggml_backend_dev_t, size_t> get_mmproj_memory_usage() const;
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();

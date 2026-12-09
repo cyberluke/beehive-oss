@@ -30,7 +30,8 @@ struct server_model_memory {
         size_t self()      const { return model + context + compute; }
     };
 
-    uint32_t n_ctx = 0; // context size this was measured at
+    uint32_t n_ctx = 0;        // context size this was measured at
+    size_t   mmproj_bytes = 0; // estimated or loaded multimodal projector bytes across devices/host
     std::vector<device_t> devices;
 
     server_model_memory() = default;

@@ -44,6 +44,40 @@ static  __global__ void im2col_kernel(
     }
 }
 
+template <typename T>
+static __global__ void im2col_small_kernel(
+        const float * __restrict__ x, T * __restrict__ dst,
+        int64_t IW, int64_t IH, int64_t IC_IH_IW, int64_t IH_IW,
+        uint3 ic_khw_fd, uint3 ow_fd, uint3 oh_fd, uint3 kh_kw_fd, uint3 kw_fd,
+        uint32_t total,
+        int s0, int s1, int p0, int p1, int d0, int d1) {
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    for (uint32_t idx = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const uint2 d0_res = fast_div_modulo(idx, ic_khw_fd);
+        const uint2 d1_res = fast_div_modulo(d0_res.x, ow_fd);
+        const uint2 d2_res = fast_div_modulo(d1_res.x, oh_fd);
+        const uint2 d3_res = fast_div_modulo(d0_res.y, kh_kw_fd);
+        const uint2 d4_res = fast_div_modulo(d3_res.y, kw_fd);
+
+        const int64_t in  = d2_res.x;
+        const int64_t ioh = d2_res.y;
+        const int64_t iow = d1_res.y;
+        const int64_t iic = d3_res.x;
+        const int64_t ikh = d4_res.x;
+        const int64_t ikw = d4_res.y;
+
+        const int64_t iiw = iow * s0 + ikw * d0 - p0;
+        const int64_t iih = ioh * s1 + ikh * d1 - p1;
+
+        if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+            dst[idx] = 0.0f;
+        } else {
+            const int64_t offset_src = iic * IC_IH_IW + in * IH_IW;
+            dst[idx] = x[offset_src + iih * IW + iiw];
+        }
+    }
+}
+
 // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
 template <typename T>
 static void im2col_cuda(const float * x, T* dst,
@@ -53,6 +87,27 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    const int64_t total = N_OH * OW * IC_KH_KW;
+    if (total == 0) {
+        return;
+    }
+
+    if (IC_KH_KW < 32 && total <= INT32_MAX) {
+        constexpr int threads_per_block = 128;
+        const uint32_t num_blocks = (uint32_t) MIN((total + threads_per_block - 1) / threads_per_block, (int64_t) 65535);
+        const uint3 ic_khw_fd = init_fastdiv_values((uint64_t) IC_KH_KW);
+        const uint3 ow_fd     = init_fastdiv_values((uint64_t) OW);
+        const uint3 oh_fd     = init_fastdiv_values((uint64_t) OH);
+        const uint3 kh_kw_fd  = init_fastdiv_values((uint64_t) KH_KW);
+        const uint3 kw_fd     = init_fastdiv_values((uint64_t) KW);
+
+        im2col_small_kernel<<<num_blocks, threads_per_block, 0, stream>>>(
+            x, dst, IW, IH, IC_IH_IW, IH_IW,
+            ic_khw_fd, ow_fd, oh_fd, kh_kw_fd, kw_fd,
+            (uint32_t) total, s0, s1, p0, p1, d0, d1);
+        return;
+    }
+
     const int threads_per_block = MIN((int)IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
     dim3 block_nums(MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
 

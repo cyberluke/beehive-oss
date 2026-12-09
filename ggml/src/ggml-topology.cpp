@@ -989,7 +989,10 @@ bool ggml_topology_compute_plan(
         }
     }
 
-    out_plan->pin_threads = user_mask_valid || strict_cpu;
+    const bool hybrid_p_pin = (snap->policy == GGML_CPU_ARCH_POLICY_HETEROGENEOUS_HYBRID &&
+                               !p_core_pinning_disabled() &&
+                               snap->p_cores_logical > 0);
+    out_plan->pin_threads = user_mask_valid || strict_cpu || hybrid_p_pin;
     for (int32_t w = 0; w < n_workers; ++w) {
         auto & wa = out_plan->workers[w];
         if ((user_mask_valid && strict_cpu) || (strict_cpu && !eligible_pus.empty())) {

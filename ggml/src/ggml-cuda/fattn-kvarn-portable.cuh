@@ -45,7 +45,14 @@ ggml_cuda_fattn_kvarn_portable_resolve(
     int pos;
     bool explicitly_staged = false;
     int assigned_slot = -1;
-    if (desc.swa || desc.read_indirect) {
+    if (desc.kv_rows != nullptr) {
+        const int32_t cell = desc.kv_rows[token];
+        if (cell < 0) {
+            return result;
+        }
+        group = cell / GGML_CUDA_FATTN_KVARN_DIM;
+        pos = cell - group * GGML_CUDA_FATTN_KVARN_DIM;
+    } else if (desc.swa || desc.read_indirect) {
         const int64_t encoded = desc.indices[token];
         if (encoded == -1) {
             return result;
@@ -819,7 +826,7 @@ static inline bool ggml_cuda_fattn_kvarn_portable_supported(
     const ggml_tensor * mt = dst->src[7];
     const ggml_tensor * aux = dst->src[8];
     const ggml_tensor * rd = dst->src[9];
-    const bool tail_attached = kt != nullptr;
+    const bool tail_attached = kt != nullptr && kt->type != GGML_TYPE_I32;
     // Source 8 is query ordering for an attached exact tail, or the optional
     // body softmax metadata output for a standalone/coordinator body pass.
     const ggml_tensor * qo = tail_attached ? aux : nullptr;
@@ -839,11 +846,13 @@ static inline bool ggml_cuda_fattn_kvarn_portable_supported(
          body_meta->ne[3] == q->ne[3] && ggml_is_contiguous(body_meta));
     const bool domain_ok = ggml_cuda_fattn_kvarn_rotated_decode_domain(dst) ||
         ggml_cuda_fattn_kvarn_domain(dst) == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED_K_ORIGINAL_V;
+    const bool stream_ok = q->ne[3] == plan.n_stream ||
+        (plan.kv_rows != nullptr && plan.n_stream == 1 && q->ne[3] == plan.kv_rows->ne[1]);
     return domain_ok &&
         (q->ne[0] == 64 || q->ne[0] == 128 || q->ne[0] == 256 || q->ne[0] == 512) &&
         q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         q->ne[0] == dst->src[1]->ne[0] && q->ne[0] == dst->src[2]->ne[0] &&
-        q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] == plan.n_stream &&
+        q->ne[1] > 0 && q->ne[2] > 0 && stream_ok &&
         q->ne[2] % plan.n_kv_heads == 0 &&
         (mask == nullptr || mask->type == GGML_TYPE_F16) &&
         (sinks == nullptr || sinks->type == GGML_TYPE_F32) &&
@@ -863,7 +872,7 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
     const ggml_tensor * mt = dst->src[7];
     const ggml_tensor * aux = dst->src[8];
     const ggml_tensor * rd = dst->src[9];
-    const bool tail_attached = kt != nullptr;
+    const bool tail_attached = kt != nullptr && kt->type != GGML_TYPE_I32;
     const ggml_tensor * qo = tail_attached ? aux : nullptr;
     const ggml_tensor * body_meta = tail_attached ? nullptr : aux;
     float scale = 1.0f;
@@ -878,7 +887,8 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
-    const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const int n_q_streams = plan.kv_rows ? (int) q->ne[3] : plan.n_stream;
+    const size_t n_desc = (size_t) n_q_streams * plan.n_kv_heads;
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
     const int n_splits = D == 64 ?
@@ -891,7 +901,7 @@ static void ggml_cuda_fattn_kvarn_portable_launch(
     ggml_cuda_pool_alloc<float2> partial_meta(pool, partial_meta_elements);
     const bool v_original_domain = ggml_cuda_fattn_kvarn_v_original_domain(dst);
     ggml_cuda_fattn_kvarn_init_descs(
-        plan, k_desc.get(), v_desc.get(), 0, v_original_domain ? 1 : 0, stream);
+        plan, k_desc.get(), v_desc.get(), 0, v_original_domain ? 1 : 0, stream, n_q_streams);
     ggml_cuda_kv_memory_transient_stats_record_kvarn(
         k_desc.actual_size + v_desc.actual_size + partial.actual_size + partial_meta.actual_size,
         0, 0,

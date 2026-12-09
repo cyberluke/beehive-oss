@@ -46,15 +46,20 @@ json server_model_memory::to_json() const {
         }
         devs.push_back(std::move(jd));
     }
-    return {
+    json res = {
         {"n_ctx",   n_ctx},
         {"devices", devs},
     };
+    if (mmproj_bytes > 0) {
+        res["mmproj_bytes"] = mmproj_bytes;
+    }
+    return res;
 }
 
 server_model_memory server_model_memory::from_json(const json & j) {
     server_model_memory mem;
-    mem.n_ctx = j.at("n_ctx").get<uint32_t>();
+    mem.n_ctx        = j.at("n_ctx").get<uint32_t>();
+    mem.mmproj_bytes = json_value(j, "mmproj_bytes", (size_t) 0);
     for (const auto & jd : j.at("devices")) {
         device_t d;
         d.kind    = jd.at("kind").get<std::string>();

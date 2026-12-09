@@ -335,6 +335,10 @@ function(llama_build_and_test source)
 endfunction()
 
 llama_build_and_test(test-io-write-host.cpp LINK ggml)
+llama_build_and_test(test-qsa-kv-rows.cpp LABEL main LINK ggml ARGS --no-bench)
+if (GGML_CUDA AND NOT GGML_BACKEND_DL)
+    target_compile_definitions(test-qsa-kv-rows PRIVATE TEST_QSA_CUDA_BENCH)
+endif()
 
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
@@ -396,6 +400,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-kv-tail-input PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-nextn-flags.cpp)
     target_include_directories(test-nextn-flags PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-moe-cache-hits.cpp LABEL "behavior")
+    target_include_directories(test-moe-cache-hits PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
@@ -474,6 +480,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         NAME test-qsa-exact-tail
         LABEL main
         ARGS --test-qsa-exact-tail -s 12345
+    )
+    llama_test(
+        test-llama-archs
+        NAME test-qsa-kv-rows-e2e
+        LABEL main
+        ARGS --test-qsa-kv-rows -s 12345
     )
 
     # Retain the full legacy recurrent architecture sweep alongside the consolidated suite.
@@ -975,6 +987,11 @@ target_compile_features(test-qk-sinq-model PRIVATE cxx_std_17)
 target_include_directories(test-qk-sinq-model PRIVATE ../src ../vendor/nlohmann)
 target_link_libraries(test-qk-sinq-model PRIVATE llama ggml llama-sinq-optimizer)
 add_test(NAME test-qk-sinq-model COMMAND test-qk-sinq-model ${CMAKE_CURRENT_BINARY_DIR}/qk-sinq-model-fixtures)
+
+add_executable(test-moe-repack-integrity test-moe-repack-integrity.cpp)
+target_compile_features(test-moe-repack-integrity PRIVATE cxx_std_17)
+target_link_libraries(test-moe-repack-integrity PRIVATE llama ggml)
+add_test(NAME test-moe-repack-integrity COMMAND test-moe-repack-integrity ${CMAKE_CURRENT_BINARY_DIR}/moe-repack-integrity-fixtures)
 
 # Uses the real model split callback, which is not exported by Windows DLLs.
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

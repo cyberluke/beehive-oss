@@ -342,6 +342,8 @@ static void test_multi_session_isolation_and_checkpoint() {
     common_speculative_ptr spec(common_speculative_init(sp, 2));
     assert(spec != nullptr);
     assert(common_speculative_n_max(spec.get()) == 16);
+    assert(common_speculative_adaptive_dm_supported(spec.get()));
+    assert(!common_speculative_adaptive_dm_gate_only(spec.get()));
 
     const llama_tokens secret_prompt = {11, 22, 33, 44, 55, 66, 11, 22, 33, 44, 55, 66};
     const llama_tokens s0_query      = {11, 22, 33, 44, 55, 66, 11, 22, 33, 44, 55, 66, 11, 22, 33};
@@ -429,6 +431,39 @@ static void test_multi_session_isolation_and_checkpoint() {
     }
     common_speculative_draft(spec.get());
     assert(out_new.empty());
+
+    // Wide-64 check: DRAFT_SUFFIX proposes > 16 tokens when n_max = 64
+    {
+        common_params_speculative sp64;
+        sp64.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SUFFIX };
+        sp64.suffix.n_max = 64;
+        sp64.suffix.max_spec_factor = 4.0f;
+        sp64.suffix.min_net_gain = 0.01f;
+        common_speculative_ptr spec64(common_speculative_init(sp64, 1));
+        assert(spec64 != nullptr);
+        assert(common_speculative_n_max(spec64.get()) == 64);
+
+        llama_tokens wide_prompt;
+        for (int t = 100; t < 180; ++t) {
+            wide_prompt.push_back(t);
+        }
+        for (int t = 100; t < 112; ++t) {
+            wide_prompt.push_back(t);
+        }
+        common_speculative_begin(spec64.get(), 0, wide_prompt);
+        llama_tokens out64;
+        {
+            auto & dp = common_speculative_get_draft_params(spec64.get(), 0);
+            dp.drafting = true;
+            dp.n_max    = 64;
+            dp.id_last  = 112;
+            dp.prompt   = &wide_prompt;
+            dp.result   = &out64;
+        }
+        common_speculative_draft(spec64.get());
+        assert(out64.size() > 16 && out64.size() <= 64);
+        assert(out64[0] == 113);
+    }
 
     std::printf("[PASS] test_multi_session_isolation_and_checkpoint\n");
 }

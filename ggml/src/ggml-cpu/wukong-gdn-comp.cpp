@@ -29,6 +29,18 @@
 #    define WUKONG_GDN_SIMD_128 0
 #endif
 
+#if WUKONG_GDN_X86 && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#    define WUKONG_GDN_SIMD_256 1
+#else
+#    define WUKONG_GDN_SIMD_256 0
+#endif
+
+#if WUKONG_GDN_SIMD_128 && (defined(__F16C__) || (WUKONG_GDN_SIMD_256 && defined(_MSC_VER)))
+#    define WUKONG_GDN_HAS_F16C 1
+#else
+#    define WUKONG_GDN_HAS_F16C 0
+#endif
+
 #if WUKONG_GDN_SIMD_128
 #    if defined(__FMA__)
 #        define WUKONG_GDN_FMADD(a, b, c)  _mm_fmadd_ps((a), (b), (c))
@@ -71,7 +83,7 @@ static inline void wukong_load_i8x16_to_f32(
 
 // Safe FP16 conversion independent of ggml_table_f32_f16 initialization.
 static inline float wukong_fp16_to_fp32_scalar(uint16_t h) {
-#if WUKONG_GDN_SIMD_128 && defined(__F16C__)
+#if WUKONG_GDN_HAS_F16C
 #    if defined(_MSC_VER)
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
 #    else
@@ -83,7 +95,7 @@ static inline float wukong_fp16_to_fp32_scalar(uint16_t h) {
 }
 
 static inline uint16_t wukong_fp32_to_fp16_scalar(float f) {
-#if WUKONG_GDN_SIMD_128 && defined(__F16C__)
+#if WUKONG_GDN_HAS_F16C
 #    if defined(_MSC_VER)
     return (uint16_t) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT), 0);
 #    else
@@ -96,7 +108,7 @@ static inline uint16_t wukong_fp32_to_fp16_scalar(float f) {
 
 #if WUKONG_GDN_SIMD_128
 static inline __m128 wukong_load_f16x4_to_f32(const uint16_t * ptr) {
-#if defined(__F16C__)
+#if WUKONG_GDN_HAS_F16C
     return _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(ptr)));
 #else
     const __m128i h4       = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(ptr));
@@ -121,7 +133,7 @@ static inline __m128 wukong_load_f16x4_to_f32(const uint16_t * ptr) {
 }
 
 static inline void wukong_store_f32_to_f16x4(uint16_t * ptr, __m128 v) {
-#if defined(__F16C__)
+#if WUKONG_GDN_HAS_F16C
     _mm_storel_epi64(reinterpret_cast<__m128i *>(ptr), _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
 #else
     const __m128i u        = _mm_castps_si128(v);
@@ -150,6 +162,74 @@ static inline void wukong_store_f32_to_f16x4(uint16_t * ptr, __m128 v) {
 #endif
 }
 #endif // WUKONG_GDN_SIMD_128
+
+#if WUKONG_GDN_SIMD_256
+#    define WUKONG_GDN_FMADD_256(a, b, c)  _mm256_fmadd_ps((a), (b), (c))
+#    define WUKONG_GDN_FNMADD_256(a, b, c) _mm256_fnmadd_ps((a), (b), (c))
+
+static inline float wukong_hsum_m256(__m256 v) {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    return wukong_hsum_m128(_mm_add_ps(lo, hi));
+}
+
+static inline float wukong_hmax_m256(__m256 v) {
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+    return _mm_cvtss_f32(m);
+}
+
+static inline __m256 wukong_load_f16x8_to_f32(const uint16_t * ptr) {
+#if WUKONG_GDN_HAS_F16C
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(ptr)));
+#else
+    const __m128 lo = wukong_load_f16x4_to_f32(ptr);
+    const __m128 hi = wukong_load_f16x4_to_f32(ptr + 4);
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+#endif
+}
+
+static inline void wukong_store_f32_to_f16x8(uint16_t * ptr, __m256 v) {
+#if WUKONG_GDN_HAS_F16C
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(ptr), _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+#else
+    wukong_store_f32_to_f16x4(ptr,     _mm256_castps256_ps128(v));
+    wukong_store_f32_to_f16x4(ptr + 4, _mm256_extractf128_ps(v, 1));
+#endif
+}
+
+static inline __m256 wukong_load_i8x8_to_f32(const int8_t * ptr) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(ptr))));
+}
+
+static inline void wukong_load_i8x32_to_f32(
+        const int8_t * ptr,
+        __m256 & f0, __m256 & f1, __m256 & f2, __m256 & f3) {
+    const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ptr));
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+    f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+    f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+}
+
+static inline __m256i wukong_pack_i32x32_to_i8x32(
+        __m256i i0, __m256i i1, __m256i i2, __m256i i3) {
+    const __m256i p01  = _mm256_packs_epi32(i0, i1);
+    const __m256i p23  = _mm256_packs_epi32(i2, i3);
+    const __m256i p    = _mm256_packs_epi16(p01, p23);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    return _mm256_permutevar8x32_epi32(p, perm);
+}
+
+static inline __m128i wukong_pack_i32x16_to_i8x16(__m256i i0, __m256i i1) {
+    const __m256i p01 = _mm256_packs_epi32(i0, i1);
+    const __m256i ord = _mm256_permute4x64_epi64(p01, 0xD8);
+    return _mm_packs_epi16(_mm256_castsi256_si128(ord), _mm256_extracti128_si256(ord, 1));
+}
+#endif // WUKONG_GDN_SIMD_256
 
 static inline size_t wukong_align_up(size_t val, size_t align) {
     return (val + align - 1) & ~(align - 1);
@@ -299,12 +379,28 @@ size_t wukong_gdn_comp_scratch_floats(const struct wukong_gdn_comp_config * cfg)
 }
 
 // ============================================================================
-// 128-bit SIMD Vector Kernels
+// 256-bit AVX2 + FMA3 + F16C & 128-bit SIMD Vector Kernels
 // ============================================================================
 
 static inline float vec_dot_f32(int32_t n, const float * a, const float * b) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    for (; i + 31 < n; i += 32) {
+        acc0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(a + i +  0), _mm256_loadu_ps(b + i +  0), acc0);
+        acc1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(a + i +  8), _mm256_loadu_ps(b + i +  8), acc1);
+        acc2 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), acc2);
+        acc3 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), acc3);
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    for (; i + 7 < n; i += 8) {
+        acc0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    float sum = wukong_hsum_m256(acc0);
+#elif WUKONG_GDN_SIMD_128
     __m128 acc0 = _mm_setzero_ps();
     __m128 acc1 = _mm_setzero_ps();
     for (; i + 7 < n; i += 8) {
@@ -329,7 +425,25 @@ static inline void vec_dual_dot_f32(
         int32_t n, const float * x, const float * a, const float * b,
         float * out_a, float * out_b) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    __m256 aa0 = _mm256_setzero_ps(), aa1 = _mm256_setzero_ps();
+    __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        const __m256 vx0 = _mm256_loadu_ps(x + i);
+        const __m256 vx1 = _mm256_loadu_ps(x + i + 8);
+        aa0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(a + i),     aa0);
+        aa1 = WUKONG_GDN_FMADD_256(vx1, _mm256_loadu_ps(a + i + 8), aa1);
+        ab0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(b + i),     ab0);
+        ab1 = WUKONG_GDN_FMADD_256(vx1, _mm256_loadu_ps(b + i + 8), ab1);
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 vx0 = _mm256_loadu_ps(x + i);
+        aa0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(a + i), aa0);
+        ab0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(b + i), ab0);
+    }
+    float sa = wukong_hsum_m256(_mm256_add_ps(aa0, aa1));
+    float sb = wukong_hsum_m256(_mm256_add_ps(ab0, ab1));
+#elif WUKONG_GDN_SIMD_128
     __m128 aa0 = _mm_setzero_ps(), aa1 = _mm_setzero_ps();
     __m128 ab0 = _mm_setzero_ps(), ab1 = _mm_setzero_ps();
     for (; i + 7 < n; i += 8) {
@@ -362,7 +476,28 @@ static inline void vec_dual_dot_f16_save(
         int32_t n, const uint16_t * x, const float * a, const float * b,
         float * save_f32, float * out_a, float * out_b) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    __m256 aa0 = _mm256_setzero_ps(), aa1 = _mm256_setzero_ps();
+    __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        const __m256 vx0 = wukong_load_f16x8_to_f32(x + i);
+        const __m256 vx1 = wukong_load_f16x8_to_f32(x + i + 8);
+        _mm256_storeu_ps(save_f32 + i,     vx0);
+        _mm256_storeu_ps(save_f32 + i + 8, vx1);
+        aa0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(a + i),     aa0);
+        aa1 = WUKONG_GDN_FMADD_256(vx1, _mm256_loadu_ps(a + i + 8), aa1);
+        ab0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(b + i),     ab0);
+        ab1 = WUKONG_GDN_FMADD_256(vx1, _mm256_loadu_ps(b + i + 8), ab1);
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 vx0 = wukong_load_f16x8_to_f32(x + i);
+        _mm256_storeu_ps(save_f32 + i, vx0);
+        aa0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(a + i), aa0);
+        ab0 = WUKONG_GDN_FMADD_256(vx0, _mm256_loadu_ps(b + i), ab0);
+    }
+    float sa = wukong_hsum_m256(_mm256_add_ps(aa0, aa1));
+    float sb = wukong_hsum_m256(_mm256_add_ps(ab0, ab1));
+#elif WUKONG_GDN_SIMD_128
     __m128 aa0 = _mm_setzero_ps(), aa1 = _mm_setzero_ps();
     __m128 ab0 = _mm_setzero_ps(), ab1 = _mm_setzero_ps();
     for (; i + 7 < n; i += 8) {
@@ -400,7 +535,36 @@ static inline void vec_dual_dot_i8_save(
         int32_t n, const int8_t * qx, float scale, const float * a, const float * b,
         float * save_raw_f32, float * out_a, float * out_b) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    __m256 aa0 = _mm256_setzero_ps(), aa1 = _mm256_setzero_ps();
+    __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps();
+    for (; i + 31 < n; i += 32) {
+        __m256 f0, f1, f2, f3;
+        wukong_load_i8x32_to_f32(qx + i, f0, f1, f2, f3);
+        _mm256_storeu_ps(save_raw_f32 + i +  0, f0);
+        _mm256_storeu_ps(save_raw_f32 + i +  8, f1);
+        _mm256_storeu_ps(save_raw_f32 + i + 16, f2);
+        _mm256_storeu_ps(save_raw_f32 + i + 24, f3);
+
+        aa0 = WUKONG_GDN_FMADD_256(f0, _mm256_loadu_ps(a + i +  0), aa0);
+        aa1 = WUKONG_GDN_FMADD_256(f1, _mm256_loadu_ps(a + i +  8), aa1);
+        aa0 = WUKONG_GDN_FMADD_256(f2, _mm256_loadu_ps(a + i + 16), aa0);
+        aa1 = WUKONG_GDN_FMADD_256(f3, _mm256_loadu_ps(a + i + 24), aa1);
+
+        ab0 = WUKONG_GDN_FMADD_256(f0, _mm256_loadu_ps(b + i +  0), ab0);
+        ab1 = WUKONG_GDN_FMADD_256(f1, _mm256_loadu_ps(b + i +  8), ab1);
+        ab0 = WUKONG_GDN_FMADD_256(f2, _mm256_loadu_ps(b + i + 16), ab0);
+        ab1 = WUKONG_GDN_FMADD_256(f3, _mm256_loadu_ps(b + i + 24), ab1);
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 f0 = wukong_load_i8x8_to_f32(qx + i);
+        _mm256_storeu_ps(save_raw_f32 + i, f0);
+        aa0 = WUKONG_GDN_FMADD_256(f0, _mm256_loadu_ps(a + i), aa0);
+        ab0 = WUKONG_GDN_FMADD_256(f0, _mm256_loadu_ps(b + i), ab0);
+    }
+    float sa = wukong_hsum_m256(_mm256_add_ps(aa0, aa1));
+    float sb = wukong_hsum_m256(_mm256_add_ps(ab0, ab1));
+#elif WUKONG_GDN_SIMD_128
     __m128 aa0 = _mm_setzero_ps(), aa1 = _mm_setzero_ps();
     __m128 ab0 = _mm_setzero_ps(), ab1 = _mm_setzero_ps();
     for (; i + 15 < n; i += 16) {
@@ -437,12 +601,85 @@ static inline void vec_dual_dot_i8_save(
 }
 
 // Project x onto ncols columns (stride_floats apart): out[j] = dot(cols[j], x).
-// Batches 4 columns at a time to reuse loads of x in 128-bit registers.
+// Batches 8/4 columns at a time in 256-bit registers (or 4 columns in 128-bit registers) to reuse loads of x.
 static void mat_t_vec_f32(
         int32_t d, int32_t ncols, const float * cols, int32_t stride_floats,
         const float * x, float * out) {
     int32_t j = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    for (; j + 7 < ncols; j += 8) {
+        const float * c0 = cols + (size_t) (j + 0) * stride_floats;
+        const float * c1 = cols + (size_t) (j + 1) * stride_floats;
+        const float * c2 = cols + (size_t) (j + 2) * stride_floats;
+        const float * c3 = cols + (size_t) (j + 3) * stride_floats;
+        const float * c4 = cols + (size_t) (j + 4) * stride_floats;
+        const float * c5 = cols + (size_t) (j + 5) * stride_floats;
+        const float * c6 = cols + (size_t) (j + 6) * stride_floats;
+        const float * c7 = cols + (size_t) (j + 7) * stride_floats;
+        __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+        __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+        __m256 s4 = _mm256_setzero_ps(), s5 = _mm256_setzero_ps();
+        __m256 s6 = _mm256_setzero_ps(), s7 = _mm256_setzero_ps();
+        int32_t i = 0;
+        for (; i + 7 < d; i += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + i);
+            s0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c0 + i), vx, s0);
+            s1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c1 + i), vx, s1);
+            s2 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c2 + i), vx, s2);
+            s3 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c3 + i), vx, s3);
+            s4 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c4 + i), vx, s4);
+            s5 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c5 + i), vx, s5);
+            s6 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c6 + i), vx, s6);
+            s7 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c7 + i), vx, s7);
+        }
+        float f0 = wukong_hsum_m256(s0), f1 = wukong_hsum_m256(s1);
+        float f2 = wukong_hsum_m256(s2), f3 = wukong_hsum_m256(s3);
+        float f4 = wukong_hsum_m256(s4), f5 = wukong_hsum_m256(s5);
+        float f6 = wukong_hsum_m256(s6), f7 = wukong_hsum_m256(s7);
+        for (; i < d; ++i) {
+            const float xv = x[i];
+            f0 += c0[i] * xv; f1 += c1[i] * xv;
+            f2 += c2[i] * xv; f3 += c3[i] * xv;
+            f4 += c4[i] * xv; f5 += c5[i] * xv;
+            f6 += c6[i] * xv; f7 += c7[i] * xv;
+        }
+        out[j + 0] = f0; out[j + 1] = f1;
+        out[j + 2] = f2; out[j + 3] = f3;
+        out[j + 4] = f4; out[j + 5] = f5;
+        out[j + 6] = f6; out[j + 7] = f7;
+    }
+    for (; j + 3 < ncols; j += 4) {
+        const float * c0 = cols + (size_t) (j + 0) * stride_floats;
+        const float * c1 = cols + (size_t) (j + 1) * stride_floats;
+        const float * c2 = cols + (size_t) (j + 2) * stride_floats;
+        const float * c3 = cols + (size_t) (j + 3) * stride_floats;
+        __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+        __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+        int32_t i = 0;
+        for (; i + 7 < d; i += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + i);
+            s0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c0 + i), vx, s0);
+            s1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c1 + i), vx, s1);
+            s2 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c2 + i), vx, s2);
+            s3 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c3 + i), vx, s3);
+        }
+        float f0 = wukong_hsum_m256(s0);
+        float f1 = wukong_hsum_m256(s1);
+        float f2 = wukong_hsum_m256(s2);
+        float f3 = wukong_hsum_m256(s3);
+        for (; i < d; ++i) {
+            const float xv = x[i];
+            f0 += c0[i] * xv;
+            f1 += c1[i] * xv;
+            f2 += c2[i] * xv;
+            f3 += c3[i] * xv;
+        }
+        out[j + 0] = f0;
+        out[j + 1] = f1;
+        out[j + 2] = f2;
+        out[j + 3] = f3;
+    }
+#elif WUKONG_GDN_SIMD_128
     for (; j + 3 < ncols; j += 4) {
         const float * c0 = cols + (size_t) (j + 0) * stride_floats;
         const float * c1 = cols + (size_t) (j + 1) * stride_floats;
@@ -485,7 +722,45 @@ static void mat_vec_acc_f32(
         int32_t d, int32_t ncols, const float * cols, int32_t stride_floats,
         const float * coeffs, float * dst) {
     int32_t j = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    for (; j + 3 < ncols; j += 4) {
+        const float * c0 = cols + (size_t) (j + 0) * stride_floats;
+        const float * c1 = cols + (size_t) (j + 1) * stride_floats;
+        const float * c2 = cols + (size_t) (j + 2) * stride_floats;
+        const float * c3 = cols + (size_t) (j + 3) * stride_floats;
+        const __m256 k0 = _mm256_set1_ps(coeffs[j + 0]);
+        const __m256 k1 = _mm256_set1_ps(coeffs[j + 1]);
+        const __m256 k2 = _mm256_set1_ps(coeffs[j + 2]);
+        const __m256 k3 = _mm256_set1_ps(coeffs[j + 3]);
+        int32_t i = 0;
+        for (; i + 15 < d; i += 16) {
+            __m256 vd0 = _mm256_loadu_ps(dst + i);
+            __m256 vd1 = _mm256_loadu_ps(dst + i + 8);
+            vd0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c0 + i),     k0, vd0);
+            vd1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c0 + i + 8), k0, vd1);
+            vd0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c1 + i),     k1, vd0);
+            vd1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c1 + i + 8), k1, vd1);
+            vd0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c2 + i),     k2, vd0);
+            vd1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c2 + i + 8), k2, vd1);
+            vd0 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c3 + i),     k3, vd0);
+            vd1 = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c3 + i + 8), k3, vd1);
+            _mm256_storeu_ps(dst + i,     vd0);
+            _mm256_storeu_ps(dst + i + 8, vd1);
+        }
+        for (; i + 7 < d; i += 8) {
+            __m256 vd = _mm256_loadu_ps(dst + i);
+            vd = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c0 + i), k0, vd);
+            vd = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c1 + i), k1, vd);
+            vd = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c2 + i), k2, vd);
+            vd = WUKONG_GDN_FMADD_256(_mm256_loadu_ps(c3 + i), k3, vd);
+            _mm256_storeu_ps(dst + i, vd);
+        }
+        for (; i < d; ++i) {
+            dst[i] += c0[i] * coeffs[j + 0] + c1[i] * coeffs[j + 1] +
+                      c2[i] * coeffs[j + 2] + c3[i] * coeffs[j + 3];
+        }
+    }
+#elif WUKONG_GDN_SIMD_128
     for (; j + 3 < ncols; j += 4) {
         const float * c0 = cols + (size_t) (j + 0) * stride_floats;
         const float * c1 = cols + (size_t) (j + 1) * stride_floats;
@@ -514,7 +789,16 @@ static void mat_vec_acc_f32(
         const float * cj = cols + (size_t) j * stride_floats;
         const float kj   = coeffs[j];
         int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vk = _mm256_set1_ps(kj);
+        for (; i + 15 < d; i += 16) {
+            _mm256_storeu_ps(dst + i,     WUKONG_GDN_FMADD_256(_mm256_loadu_ps(cj + i),     vk, _mm256_loadu_ps(dst + i)));
+            _mm256_storeu_ps(dst + i + 8, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(cj + i + 8), vk, _mm256_loadu_ps(dst + i + 8)));
+        }
+        for (; i + 7 < d; i += 8) {
+            _mm256_storeu_ps(dst + i, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(cj + i), vk, _mm256_loadu_ps(dst + i)));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vk = _mm_set1_ps(kj);
         for (; i + 3 < d; i += 4) {
             _mm_storeu_ps(dst + i, WUKONG_GDN_FMADD(_mm_loadu_ps(cj + i), vk, _mm_loadu_ps(dst + i)));
@@ -531,7 +815,45 @@ static void mat_vec_sub_f32(
         int32_t d, int32_t ncols, const float * cols, int32_t stride_floats,
         const float * coeffs, float * dst) {
     int32_t j = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    for (; j + 3 < ncols; j += 4) {
+        const float * c0 = cols + (size_t) (j + 0) * stride_floats;
+        const float * c1 = cols + (size_t) (j + 1) * stride_floats;
+        const float * c2 = cols + (size_t) (j + 2) * stride_floats;
+        const float * c3 = cols + (size_t) (j + 3) * stride_floats;
+        const __m256 k0 = _mm256_set1_ps(coeffs[j + 0]);
+        const __m256 k1 = _mm256_set1_ps(coeffs[j + 1]);
+        const __m256 k2 = _mm256_set1_ps(coeffs[j + 2]);
+        const __m256 k3 = _mm256_set1_ps(coeffs[j + 3]);
+        int32_t i = 0;
+        for (; i + 15 < d; i += 16) {
+            __m256 vd0 = _mm256_loadu_ps(dst + i);
+            __m256 vd1 = _mm256_loadu_ps(dst + i + 8);
+            vd0 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c0 + i),     k0, vd0);
+            vd1 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c0 + i + 8), k0, vd1);
+            vd0 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c1 + i),     k1, vd0);
+            vd1 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c1 + i + 8), k1, vd1);
+            vd0 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c2 + i),     k2, vd0);
+            vd1 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c2 + i + 8), k2, vd1);
+            vd0 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c3 + i),     k3, vd0);
+            vd1 = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c3 + i + 8), k3, vd1);
+            _mm256_storeu_ps(dst + i,     vd0);
+            _mm256_storeu_ps(dst + i + 8, vd1);
+        }
+        for (; i + 7 < d; i += 8) {
+            __m256 vd = _mm256_loadu_ps(dst + i);
+            vd = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c0 + i), k0, vd);
+            vd = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c1 + i), k1, vd);
+            vd = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c2 + i), k2, vd);
+            vd = WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(c3 + i), k3, vd);
+            _mm256_storeu_ps(dst + i, vd);
+        }
+        for (; i < d; ++i) {
+            dst[i] -= c0[i] * coeffs[j + 0] + c1[i] * coeffs[j + 1] +
+                      c2[i] * coeffs[j + 2] + c3[i] * coeffs[j + 3];
+        }
+    }
+#elif WUKONG_GDN_SIMD_128
     for (; j + 3 < ncols; j += 4) {
         const float * c0 = cols + (size_t) (j + 0) * stride_floats;
         const float * c1 = cols + (size_t) (j + 1) * stride_floats;
@@ -560,7 +882,16 @@ static void mat_vec_sub_f32(
         const float * cj = cols + (size_t) j * stride_floats;
         const float kj   = coeffs[j];
         int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vk = _mm256_set1_ps(kj);
+        for (; i + 15 < d; i += 16) {
+            _mm256_storeu_ps(dst + i,     WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(cj + i),     vk, _mm256_loadu_ps(dst + i)));
+            _mm256_storeu_ps(dst + i + 8, WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(cj + i + 8), vk, _mm256_loadu_ps(dst + i + 8)));
+        }
+        for (; i + 7 < d; i += 8) {
+            _mm256_storeu_ps(dst + i, WUKONG_GDN_FNMADD_256(_mm256_loadu_ps(cj + i), vk, _mm256_loadu_ps(dst + i)));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vk = _mm_set1_ps(kj);
         for (; i + 3 < d; i += 4) {
             _mm_storeu_ps(dst + i, WUKONG_GDN_FNMADD(_mm_loadu_ps(cj + i), vk, _mm_loadu_ps(dst + i)));
@@ -575,7 +906,20 @@ static void mat_vec_sub_f32(
 // Column update: dst = alpha * src + delta * k
 static void update_col_f32_to_f32(int32_t n, float * dst, const float * src, const float * k, float alpha, float delta) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 va = _mm256_set1_ps(alpha);
+    const __m256 vd = _mm256_set1_ps(delta);
+    for (; i + 15 < n; i += 16) {
+        const __m256 s0 = _mm256_mul_ps(va, _mm256_loadu_ps(src + i));
+        const __m256 s1 = _mm256_mul_ps(va, _mm256_loadu_ps(src + i + 8));
+        _mm256_storeu_ps(dst + i,     WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i),     s0));
+        _mm256_storeu_ps(dst + i + 8, WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i + 8), s1));
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 s = _mm256_mul_ps(va, _mm256_loadu_ps(src + i));
+        _mm256_storeu_ps(dst + i, WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i), s));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 va = _mm_set1_ps(alpha);
     const __m128 vd = _mm_set1_ps(delta);
     for (; i + 3 < n; i += 4) {
@@ -590,7 +934,20 @@ static void update_col_f32_to_f32(int32_t n, float * dst, const float * src, con
 
 static void update_col_f32_to_f16(int32_t n, uint16_t * dst, const float * src, const float * k, float alpha, float delta) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 va = _mm256_set1_ps(alpha);
+    const __m256 vd = _mm256_set1_ps(delta);
+    for (; i + 15 < n; i += 16) {
+        const __m256 s0 = _mm256_mul_ps(va, _mm256_loadu_ps(src + i));
+        const __m256 s1 = _mm256_mul_ps(va, _mm256_loadu_ps(src + i + 8));
+        wukong_store_f32_to_f16x8(dst + i,     WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i),     s0));
+        wukong_store_f32_to_f16x8(dst + i + 8, WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i + 8), s1));
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 s = _mm256_mul_ps(va, _mm256_loadu_ps(src + i));
+        wukong_store_f32_to_f16x8(dst + i, WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i), s));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 va = _mm_set1_ps(alpha);
     const __m128 vd = _mm_set1_ps(delta);
     for (; i + 3 < n; i += 4) {
@@ -609,7 +966,33 @@ static void update_col_raw_f32_to_i8(
     const float alpha_scale = alpha * (*io_scale);
     float max_abs = 0.0f;
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 vas       = _mm256_set1_ps(alpha_scale);
+    const __m256 vd        = _mm256_set1_ps(delta);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax0 = _mm256_setzero_ps();
+    __m256 vmax1 = _mm256_setzero_ps();
+    for (; i + 31 < n; i += 32) {
+        const __m256 r0 = WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i +  0), _mm256_mul_ps(vas, _mm256_loadu_ps(raw_f32_inplace + i +  0)));
+        const __m256 r1 = WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i +  8), _mm256_mul_ps(vas, _mm256_loadu_ps(raw_f32_inplace + i +  8)));
+        const __m256 r2 = WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i + 16), _mm256_mul_ps(vas, _mm256_loadu_ps(raw_f32_inplace + i + 16)));
+        const __m256 r3 = WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i + 24), _mm256_mul_ps(vas, _mm256_loadu_ps(raw_f32_inplace + i + 24)));
+        _mm256_storeu_ps(raw_f32_inplace + i +  0, r0);
+        _mm256_storeu_ps(raw_f32_inplace + i +  8, r1);
+        _mm256_storeu_ps(raw_f32_inplace + i + 16, r2);
+        _mm256_storeu_ps(raw_f32_inplace + i + 24, r3);
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, r0));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, r1));
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, r2));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, r3));
+    }
+    for (; i + 7 < n; i += 8) {
+        const __m256 r0 = WUKONG_GDN_FMADD_256(vd, _mm256_loadu_ps(k + i), _mm256_mul_ps(vas, _mm256_loadu_ps(raw_f32_inplace + i)));
+        _mm256_storeu_ps(raw_f32_inplace + i, r0);
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, r0));
+    }
+    max_abs = wukong_hmax_m256(_mm256_max_ps(vmax0, vmax1));
+#elif WUKONG_GDN_SIMD_128
     const __m128 vas       = _mm_set1_ps(alpha_scale);
     const __m128 vd        = _mm_set1_ps(delta);
     const __m128 sign_mask = _mm_set1_ps(-0.0f);
@@ -649,7 +1032,30 @@ static void update_col_raw_f32_to_i8(
     *io_scale = sigma;
 
     i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256  vinv     = _mm256_set1_ps(inv_sigma);
+    const __m256i vmin_i16 = _mm256_set1_epi16(-127);
+    const __m256i vmax_i16 = _mm256_set1_epi16( 127);
+    for (; i + 31 < n; i += 32) {
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i +  0), vinv));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i +  8), vinv));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i + 16), vinv));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i + 24), vinv));
+        const __m256i p01 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i0, i1)));
+        const __m256i p23 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i2, i3)));
+        const __m256i p   = _mm256_packs_epi16(p01, p23);
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_permutevar8x32_epi32(p, perm));
+    }
+    for (; i + 15 < n; i += 16) {
+        const __m256i i0  = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i + 0), vinv));
+        const __m256i i1  = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(raw_f32_inplace + i + 8), vinv));
+        const __m256i p01 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i0, i1)));
+        const __m256i ord = _mm256_permute4x64_epi64(p01, 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i),
+                         _mm_packs_epi16(_mm256_castsi256_si128(ord), _mm256_extracti128_si256(ord, 1)));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 vinv   = _mm_set1_ps(inv_sigma);
     const __m128 vmin   = _mm_set1_ps(-127.0f);
     const __m128 vmax_c = _mm_set1_ps( 127.0f);
@@ -674,7 +1080,21 @@ static void update_col_raw_f32_to_i8(
 static float vec_absmax_f32(int32_t n, const float * x) {
     int32_t i = 0;
     float max_abs = 0.0f;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax0 = _mm256_setzero_ps();
+    __m256 vmax1 = _mm256_setzero_ps();
+    for (; i + 31 < n; i += 32) {
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i +  0)));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i +  8)));
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i + 16)));
+        vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i + 24)));
+    }
+    for (; i + 7 < n; i += 8) {
+        vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i)));
+    }
+    max_abs = wukong_hmax_m256(_mm256_max_ps(vmax0, vmax1));
+#elif WUKONG_GDN_SIMD_128
     const __m128 sign_mask = _mm_set1_ps(-0.0f);
     __m128 vmax = _mm_setzero_ps();
     for (; i + 3 < n; i += 4) {
@@ -703,7 +1123,30 @@ static void pack_col_i8(int32_t n, int8_t * dst, float * out_scale, const float 
     *out_scale = sigma;
 
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256  vinv     = _mm256_set1_ps(inv_sigma);
+    const __m256i vmin_i16 = _mm256_set1_epi16(-127);
+    const __m256i vmax_i16 = _mm256_set1_epi16( 127);
+    for (; i + 31 < n; i += 32) {
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i +  0), vinv));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i +  8), vinv));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 16), vinv));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 24), vinv));
+        const __m256i p01 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i0, i1)));
+        const __m256i p23 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i2, i3)));
+        const __m256i p   = _mm256_packs_epi16(p01, p23);
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_permutevar8x32_epi32(p, perm));
+    }
+    for (; i + 15 < n; i += 16) {
+        const __m256i i0  = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 0), vinv));
+        const __m256i i1  = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 8), vinv));
+        const __m256i p01 = _mm256_min_epi16(vmax_i16, _mm256_max_epi16(vmin_i16, _mm256_packs_epi32(i0, i1)));
+        const __m256i ord = _mm256_permute4x64_epi64(p01, 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i),
+                         _mm_packs_epi16(_mm256_castsi256_si128(ord), _mm256_extracti128_si256(ord, 1)));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 vinv = _mm_set1_ps(inv_sigma);
     const __m128 vmin = _mm_set1_ps(-127.0f);
     const __m128 vmax = _mm_set1_ps( 127.0f);
@@ -728,7 +1171,20 @@ static void pack_col_i8(int32_t n, int8_t * dst, float * out_scale, const float 
 
 static void unpack_col_i8(int32_t n, float * dst, const int8_t * src, float scale) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 vs = _mm256_set1_ps(scale);
+    for (; i + 31 < n; i += 32) {
+        __m256 f0, f1, f2, f3;
+        wukong_load_i8x32_to_f32(src + i, f0, f1, f2, f3);
+        _mm256_storeu_ps(dst + i +  0, _mm256_mul_ps(f0, vs));
+        _mm256_storeu_ps(dst + i +  8, _mm256_mul_ps(f1, vs));
+        _mm256_storeu_ps(dst + i + 16, _mm256_mul_ps(f2, vs));
+        _mm256_storeu_ps(dst + i + 24, _mm256_mul_ps(f3, vs));
+    }
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(wukong_load_i8x8_to_f32(src + i), vs));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 vs = _mm_set1_ps(scale);
     for (; i + 15 < n; i += 16) {
         __m128 f0, f1, f2, f3;
@@ -746,7 +1202,15 @@ static void unpack_col_i8(int32_t n, float * dst, const int8_t * src, float scal
 
 static void pack_col_f16(int32_t n, uint16_t * dst, const float * src) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    for (; i + 15 < n; i += 16) {
+        wukong_store_f32_to_f16x8(dst + i,     _mm256_loadu_ps(src + i));
+        wukong_store_f32_to_f16x8(dst + i + 8, _mm256_loadu_ps(src + i + 8));
+    }
+    for (; i + 7 < n; i += 8) {
+        wukong_store_f32_to_f16x8(dst + i, _mm256_loadu_ps(src + i));
+    }
+#elif WUKONG_GDN_SIMD_128
     for (; i + 3 < n; i += 4) {
         wukong_store_f32_to_f16x4(dst + i, _mm_loadu_ps(src + i));
     }
@@ -758,7 +1222,15 @@ static void pack_col_f16(int32_t n, uint16_t * dst, const float * src) {
 
 static void unpack_col_f16(int32_t n, float * dst, const uint16_t * src) {
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    for (; i + 15 < n; i += 16) {
+        _mm256_storeu_ps(dst + i,     wukong_load_f16x8_to_f32(src + i));
+        _mm256_storeu_ps(dst + i + 8, wukong_load_f16x8_to_f32(src + i + 8));
+    }
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, wukong_load_f16x8_to_f32(src + i));
+    }
+#elif WUKONG_GDN_SIMD_128
     for (; i + 3 < n; i += 4) {
         _mm_storeu_ps(dst + i, wukong_load_f16x4_to_f32(src + i));
     }
@@ -795,7 +1267,12 @@ static bool orthogonalize_against_E_and_U(
     }
     const float inv = 1.0f / nrm;
     int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    const __m256 vinv = _mm256_set1_ps(inv);
+    for (; i + 7 < d_v; i += 8) {
+        _mm256_storeu_ps(vec + i, _mm256_mul_ps(_mm256_loadu_ps(vec + i), vinv));
+    }
+#elif WUKONG_GDN_SIMD_128
     const __m128 vinv = _mm_set1_ps(inv);
     for (; i + 3 < d_v; i += 4) {
         _mm_storeu_ps(vec + i, _mm_mul_ps(_mm_loadu_ps(vec + i), vinv));
@@ -1141,14 +1618,28 @@ bool wukong_gdn_comp_reconstruct_dense(
             for (int32_t j = 0; j < c; ++j) {
                 const float evj = E[(size_t) j * E_col_stride_floats + v];
                 const float * cj = C_fp32.data() + (size_t) j * d_k;
-                for (int32_t k = 0; k < d_k; ++k) {
+                int32_t k = 0;
+#if WUKONG_GDN_SIMD_256
+                const __m256 ve = _mm256_set1_ps(evj);
+                for (; k + 7 < d_k; k += 8) {
+                    _mm256_storeu_ps(row + k, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(cj + k), ve, _mm256_loadu_ps(row + k)));
+                }
+#endif
+                for (; k < d_k; ++k) {
                     row[k] += cj[k] * evj;
                 }
             }
             for (int32_t j = 0; j < r; ++j) {
                 const float uvj = U_fp32[(size_t) j * d_v + v];
                 const float * bj = B_fp32.data() + (size_t) j * d_k;
-                for (int32_t k = 0; k < d_k; ++k) {
+                int32_t k = 0;
+#if WUKONG_GDN_SIMD_256
+                const __m256 vu = _mm256_set1_ps(uvj);
+                for (; k + 7 < d_k; k += 8) {
+                    _mm256_storeu_ps(row + k, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(bj + k), vu, _mm256_loadu_ps(row + k)));
+                }
+#endif
+                for (; k < d_k; ++k) {
                     row[k] += bj[k] * uvj;
                 }
             }
@@ -1160,14 +1651,28 @@ bool wukong_gdn_comp_reconstruct_dense(
             for (int32_t j = 0; j < c; ++j) {
                 const float cjk = C_fp32[(size_t) j * d_k + k];
                 const float * ej = E + (size_t) j * E_col_stride_floats;
-                for (int32_t v = 0; v < d_v; ++v) {
+                int32_t v = 0;
+#if WUKONG_GDN_SIMD_256
+                const __m256 vc = _mm256_set1_ps(cjk);
+                for (; v + 7 < d_v; v += 8) {
+                    _mm256_storeu_ps(row + v, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(ej + v), vc, _mm256_loadu_ps(row + v)));
+                }
+#endif
+                for (; v < d_v; ++v) {
                     row[v] += cjk * ej[v];
                 }
             }
             for (int32_t j = 0; j < r; ++j) {
                 const float bjk = B_fp32[(size_t) j * d_k + k];
                 const float * uj = U_fp32.data() + (size_t) j * d_v;
-                for (int32_t v = 0; v < d_v; ++v) {
+                int32_t v = 0;
+#if WUKONG_GDN_SIMD_256
+                const __m256 vb = _mm256_set1_ps(bjk);
+                for (; v + 7 < d_v; v += 8) {
+                    _mm256_storeu_ps(row + v, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(uj + v), vb, _mm256_loadu_ps(row + v)));
+                }
+#endif
+                for (; v < d_v; ++v) {
                     row[v] += bjk * uj[v];
                 }
             }
@@ -1206,7 +1711,7 @@ void wukong_gdn_comp_step_head(
     const enum wukong_storage_kind b_kind = wukong_b_storage(cfg->coeff_fmt);
     const bool u_fp16 = (cfg->flags & WUKONG_GDN_FLAG_U_FP16) != 0;
 
-    // Partition scratch buffer
+    // Partition scratch buffer (align vector/matrix bases to 32 bytes for AVX2)
     const size_t max_d = (size_t) (d_k > d_v ? d_k : d_v);
     float * ptr = scratch;
     float * p       = ptr; ptr += c;
@@ -1218,11 +1723,15 @@ void wukong_gdn_comp_step_head(
     float * b_k     = ptr; ptr += r;
     float * b_q     = ptr; ptr += r;
     float * a_q     = ptr; ptr += r;
-    float * w       = ptr; ptr += d_v;
-    float * z       = ptr; ptr += d_k;
-    float * col_tmp = ptr; ptr += max_d;
-    float * dot_vec = ptr; ptr += max_d;
-    float * A       = ptr; ptr += (size_t) r * d_k;
+    auto align32 = [](float * x) -> float * {
+        return reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(x) + 31u) & ~uintptr_t(31u));
+    };
+    ptr = align32(ptr);
+    float * w       = ptr; ptr = align32(ptr + d_v);
+    float * z       = ptr; ptr = align32(ptr + d_k);
+    float * col_tmp = ptr; ptr = align32(ptr + max_d);
+    float * dot_vec = ptr; ptr = align32(ptr + max_d);
+    float * A       = ptr; ptr = align32(ptr + (size_t) r * d_k);
     float * U_work  = ptr; (void) ptr;
 
     // Unpack U into FP32 U_work (or point directly if U is already contiguous FP32)
@@ -1352,7 +1861,16 @@ void wukong_gdn_comp_step_head(
     const float w_coeff = beta * kq_dot;
     {
         int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vwc = _mm256_set1_ps(w_coeff);
+        for (; i + 15 < d_v; i += 16) {
+            _mm256_storeu_ps(y_out + i,     _mm256_mul_ps(vwc, _mm256_loadu_ps(w + i)));
+            _mm256_storeu_ps(y_out + i + 8, _mm256_mul_ps(vwc, _mm256_loadu_ps(w + i + 8)));
+        }
+        for (; i + 7 < d_v; i += 8) {
+            _mm256_storeu_ps(y_out + i, _mm256_mul_ps(vwc, _mm256_loadu_ps(w + i)));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vwc = _mm_set1_ps(w_coeff);
         for (; i + 3 < d_v; i += 4) {
             _mm_storeu_ps(y_out + i, _mm_mul_ps(vwc, _mm_loadu_ps(w + i)));
@@ -1370,7 +1888,16 @@ void wukong_gdn_comp_step_head(
     }
     if (out_scale != 1.0f) {
         int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vs = _mm256_set1_ps(out_scale);
+        for (; i + 15 < d_v; i += 16) {
+            _mm256_storeu_ps(y_out + i,     _mm256_mul_ps(_mm256_loadu_ps(y_out + i),     vs));
+            _mm256_storeu_ps(y_out + i + 8, _mm256_mul_ps(_mm256_loadu_ps(y_out + i + 8), vs));
+        }
+        for (; i + 7 < d_v; i += 8) {
+            _mm256_storeu_ps(y_out + i, _mm256_mul_ps(_mm256_loadu_ps(y_out + i), vs));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vs = _mm_set1_ps(out_scale);
         for (; i + 3 < d_v; i += 4) {
             _mm_storeu_ps(y_out + i, _mm_mul_ps(_mm_loadu_ps(y_out + i), vs));
@@ -1420,7 +1947,16 @@ void wukong_gdn_comp_step_head(
         const float inv_rho = 1.0f / rho;
         const float brho    = beta * rho;
         int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vir = _mm256_set1_ps(inv_rho);
+        for (; i + 15 < d_v; i += 16) {
+            _mm256_storeu_ps(w + i,     _mm256_mul_ps(_mm256_loadu_ps(w + i),     vir));
+            _mm256_storeu_ps(w + i + 8, _mm256_mul_ps(_mm256_loadu_ps(w + i + 8), vir));
+        }
+        for (; i + 7 < d_v; i += 8) {
+            _mm256_storeu_ps(w + i, _mm256_mul_ps(_mm256_loadu_ps(w + i), vir));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vir = _mm_set1_ps(inv_rho);
         for (; i + 3 < d_v; i += 4) {
             _mm_storeu_ps(w + i, _mm_mul_ps(_mm_loadu_ps(w + i), vir));
@@ -1430,7 +1966,16 @@ void wukong_gdn_comp_step_head(
             w[i] *= inv_rho;
         }
         i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+        const __m256 vbr = _mm256_set1_ps(brho);
+        for (; i + 15 < d_k; i += 16) {
+            _mm256_storeu_ps(z + i,     _mm256_mul_ps(_mm256_loadu_ps(k + i),     vbr));
+            _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(_mm256_loadu_ps(k + i + 8), vbr));
+        }
+        for (; i + 7 < d_k; i += 8) {
+            _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(k + i), vbr));
+        }
+#elif WUKONG_GDN_SIMD_128
         const __m128 vbr = _mm_set1_ps(brho);
         for (; i + 3 < d_k; i += 4) {
             _mm_storeu_ps(z + i, _mm_mul_ps(_mm_loadu_ps(k + i), vbr));
@@ -1504,7 +2049,21 @@ void wukong_gdn_comp_step_head(
             : (reinterpret_cast<float *>(base + layout->u_off + (size_t) best_j * layout->u_col_stride_bytes));
         {
             int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+            const __m256 vhf = _mm256_set1_ps(hf);
+            const __m256 vsf = _mm256_set1_ps(sf);
+            for (; i + 15 < d_v; i += 16) {
+                const __m256 uo0 = _mm256_loadu_ps(u_dst_f32 + i);
+                const __m256 uo1 = _mm256_loadu_ps(u_dst_f32 + i + 8);
+                _mm256_storeu_ps(u_dst_f32 + i,     WUKONG_GDN_FMADD_256(vsf, _mm256_loadu_ps(w + i),     _mm256_mul_ps(vhf, uo0)));
+                _mm256_storeu_ps(u_dst_f32 + i + 8, WUKONG_GDN_FMADD_256(vsf, _mm256_loadu_ps(w + i + 8), _mm256_mul_ps(vhf, uo1)));
+            }
+            for (; i + 7 < d_v; i += 8) {
+                const __m256 uo = _mm256_loadu_ps(u_dst_f32 + i);
+                const __m256 un = WUKONG_GDN_FMADD_256(vsf, _mm256_loadu_ps(w + i), _mm256_mul_ps(vhf, uo));
+                _mm256_storeu_ps(u_dst_f32 + i, un);
+            }
+#elif WUKONG_GDN_SIMD_128
             const __m128 vhf = _mm_set1_ps(hf);
             const __m128 vsf = _mm_set1_ps(sf);
             for (; i + 3 < d_v; i += 4) {
@@ -1521,7 +2080,16 @@ void wukong_gdn_comp_step_head(
         if (u_norm > 0.0f) {
             const float inv_un = 1.0f / u_norm;
             int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+            const __m256 vi = _mm256_set1_ps(inv_un);
+            for (; i + 15 < d_v; i += 16) {
+                _mm256_storeu_ps(u_dst_f32 + i,     _mm256_mul_ps(_mm256_loadu_ps(u_dst_f32 + i),     vi));
+                _mm256_storeu_ps(u_dst_f32 + i + 8, _mm256_mul_ps(_mm256_loadu_ps(u_dst_f32 + i + 8), vi));
+            }
+            for (; i + 7 < d_v; i += 8) {
+                _mm256_storeu_ps(u_dst_f32 + i, _mm256_mul_ps(_mm256_loadu_ps(u_dst_f32 + i), vi));
+            }
+#elif WUKONG_GDN_SIMD_128
             const __m128 vi = _mm_set1_ps(inv_un);
             for (; i + 3 < d_v; i += 4) {
                 _mm_storeu_ps(u_dst_f32 + i, _mm_mul_ps(_mm_loadu_ps(u_dst_f32 + i), vi));
@@ -1594,7 +2162,12 @@ void wukong_gdn_comp_step_head(
         {
             const float kv = v_hh_f[r] * beta_hh_f;
             int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+            const __m256 vkv = _mm256_set1_ps(kv);
+            for (; i + 7 < d_k; i += 8) {
+                _mm256_storeu_ps(dot_vec + i, _mm256_mul_ps(_mm256_loadu_ps(z + i), vkv));
+            }
+#elif WUKONG_GDN_SIMD_128
             const __m128 vkv = _mm_set1_ps(kv);
             for (; i + 3 < d_k; i += 4) {
                 _mm_storeu_ps(dot_vec + i, _mm_mul_ps(_mm_loadu_ps(z + i), vkv));
@@ -1607,7 +2180,12 @@ void wukong_gdn_comp_step_head(
                 const float * aj = A + (size_t) j * d_k;
                 const float vj   = v_hh_f[j] * beta_hh_f;
                 i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+                const __m256 vvj = _mm256_set1_ps(vj);
+                for (; i + 7 < d_k; i += 8) {
+                    _mm256_storeu_ps(dot_vec + i, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(aj + i), vvj, _mm256_loadu_ps(dot_vec + i)));
+                }
+#elif WUKONG_GDN_SIMD_128
                 const __m128 vvj = _mm_set1_ps(vj);
                 for (; i + 3 < d_k; i += 4) {
                     _mm_storeu_ps(dot_vec + i, WUKONG_GDN_FMADD(_mm_loadu_ps(aj + i), vvj, _mm_loadu_ps(dot_vec + i)));
@@ -1621,7 +2199,12 @@ void wukong_gdn_comp_step_head(
                 float * aj     = A + (size_t) j * d_k;
                 const float vj = v_hh_f[j];
                 i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+                const __m256 vvj = _mm256_set1_ps(vj);
+                for (; i + 7 < d_k; i += 8) {
+                    _mm256_storeu_ps(aj + i, WUKONG_GDN_FNMADD_256(vvj, _mm256_loadu_ps(dot_vec + i), _mm256_loadu_ps(aj + i)));
+                }
+#elif WUKONG_GDN_SIMD_128
                 const __m128 vvj = _mm_set1_ps(vj);
                 for (; i + 3 < d_k; i += 4) {
                     _mm_storeu_ps(aj + i, WUKONG_GDN_FNMADD(vvj, _mm_loadu_ps(dot_vec + i), _mm_loadu_ps(aj + i)));
@@ -1641,7 +2224,12 @@ void wukong_gdn_comp_step_head(
         {
             const float wv = v_hh_f[r] * beta_hh_f;
             int32_t i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+            const __m256 vwv = _mm256_set1_ps(wv);
+            for (; i + 7 < d_v; i += 8) {
+                _mm256_storeu_ps(dot_vec + i, _mm256_mul_ps(_mm256_loadu_ps(w + i), vwv));
+            }
+#elif WUKONG_GDN_SIMD_128
             const __m128 vwv = _mm_set1_ps(wv);
             for (; i + 3 < d_v; i += 4) {
                 _mm_storeu_ps(dot_vec + i, _mm_mul_ps(_mm_loadu_ps(w + i), vwv));
@@ -1654,7 +2242,12 @@ void wukong_gdn_comp_step_head(
                 const float * uj = U_mut + (size_t) j * U_mut_stride;
                 const float vj   = v_hh_f[j] * beta_hh_f;
                 i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+                const __m256 vvj = _mm256_set1_ps(vj);
+                for (; i + 7 < d_v; i += 8) {
+                    _mm256_storeu_ps(dot_vec + i, WUKONG_GDN_FMADD_256(_mm256_loadu_ps(uj + i), vvj, _mm256_loadu_ps(dot_vec + i)));
+                }
+#elif WUKONG_GDN_SIMD_128
                 const __m128 vvj = _mm_set1_ps(vj);
                 for (; i + 3 < d_v; i += 4) {
                     _mm_storeu_ps(dot_vec + i, WUKONG_GDN_FMADD(_mm_loadu_ps(uj + i), vvj, _mm_loadu_ps(dot_vec + i)));
@@ -1668,7 +2261,12 @@ void wukong_gdn_comp_step_head(
                 float * uj     = U_mut + (size_t) j * U_mut_stride;
                 const float vj = v_hh_f[j];
                 i = 0;
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+                const __m256 vvj = _mm256_set1_ps(vj);
+                for (; i + 7 < d_v; i += 8) {
+                    _mm256_storeu_ps(uj + i, WUKONG_GDN_FNMADD_256(vvj, _mm256_loadu_ps(dot_vec + i), _mm256_loadu_ps(uj + i)));
+                }
+#elif WUKONG_GDN_SIMD_128
                 const __m128 vvj = _mm_set1_ps(vj);
                 for (; i + 3 < d_v; i += 4) {
                     _mm_storeu_ps(uj + i, WUKONG_GDN_FNMADD(vvj, _mm_loadu_ps(dot_vec + i), _mm_loadu_ps(uj + i)));
@@ -1828,7 +2426,7 @@ void wukong_gdn_comp_forward_slice(
 }
 
 // ============================================================================
-// Exact Dense Reference Step (matching ops.cpp L1D-tiled 128-bit SIMD path)
+// Exact Dense Reference Step (256-bit AVX2 + 128-bit L1D-tiled SIMD paths)
 // ============================================================================
 
 void wukong_gdn_comp_dense_step_ref(
@@ -1842,7 +2440,90 @@ void wukong_gdn_comp_dense_step_ref(
         float         beta,
         float         out_scale,
         float       * y_out) {
-#if WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    if ((d_k % 8 == 0)) {
+        const float kq_dot = vec_dot_f32(d_k, k, q);
+        const __m256 vg    = _mm256_set1_ps(alpha);
+
+        for (int32_t j0 = 0; j0 < d_v; j0 += 16) {
+            const int32_t n_tile = std::min<int32_t>(16, d_v - j0);
+            float d_tile[16];
+
+            int32_t jj = 0;
+            for (; jj + 3 < n_tile; jj += 4) {
+                const float * r0 = s_transposed + (size_t) (j0 + jj + 0) * d_k;
+                const float * r1 = s_transposed + (size_t) (j0 + jj + 1) * d_k;
+                const float * r2 = s_transposed + (size_t) (j0 + jj + 2) * d_k;
+                const float * r3 = s_transposed + (size_t) (j0 + jj + 3) * d_k;
+
+                __m256 sk0 = _mm256_setzero_ps(), sk1 = _mm256_setzero_ps(), sk2 = _mm256_setzero_ps(), sk3 = _mm256_setzero_ps();
+                __m256 sq0 = _mm256_setzero_ps(), sq1 = _mm256_setzero_ps(), sq2 = _mm256_setzero_ps(), sq3 = _mm256_setzero_ps();
+
+                for (int32_t i = 0; i < d_k; i += 8) {
+                    const __m256 vk = _mm256_loadu_ps(k + i);
+                    const __m256 vq = _mm256_loadu_ps(q + i);
+                    const __m256 s0 = _mm256_loadu_ps(r0 + i);
+                    const __m256 s1 = _mm256_loadu_ps(r1 + i);
+                    const __m256 s2 = _mm256_loadu_ps(r2 + i);
+                    const __m256 s3 = _mm256_loadu_ps(r3 + i);
+                    sk0 = WUKONG_GDN_FMADD_256(s0, vk, sk0); sq0 = WUKONG_GDN_FMADD_256(s0, vq, sq0);
+                    sk1 = WUKONG_GDN_FMADD_256(s1, vk, sk1); sq1 = WUKONG_GDN_FMADD_256(s1, vq, sq1);
+                    sk2 = WUKONG_GDN_FMADD_256(s2, vk, sk2); sq2 = WUKONG_GDN_FMADD_256(s2, vq, sq2);
+                    sk3 = WUKONG_GDN_FMADD_256(s3, vk, sk3); sq3 = WUKONG_GDN_FMADD_256(s3, vq, sq3);
+                }
+
+                const float dj0 = (v[j0 + jj + 0] - alpha * wukong_hsum_m256(sk0)) * beta;
+                const float dj1 = (v[j0 + jj + 1] - alpha * wukong_hsum_m256(sk1)) * beta;
+                const float dj2 = (v[j0 + jj + 2] - alpha * wukong_hsum_m256(sk2)) * beta;
+                const float dj3 = (v[j0 + jj + 3] - alpha * wukong_hsum_m256(sk3)) * beta;
+
+                d_tile[jj + 0] = dj0; d_tile[jj + 1] = dj1; d_tile[jj + 2] = dj2; d_tile[jj + 3] = dj3;
+
+                y_out[j0 + jj + 0] = (alpha * wukong_hsum_m256(sq0) + dj0 * kq_dot) * out_scale;
+                y_out[j0 + jj + 1] = (alpha * wukong_hsum_m256(sq1) + dj1 * kq_dot) * out_scale;
+                y_out[j0 + jj + 2] = (alpha * wukong_hsum_m256(sq2) + dj2 * kq_dot) * out_scale;
+                y_out[j0 + jj + 3] = (alpha * wukong_hsum_m256(sq3) + dj3 * kq_dot) * out_scale;
+            }
+            for (; jj < n_tile; ++jj) {
+                const float * r0 = s_transposed + (size_t) (j0 + jj) * d_k;
+                float sk = 0.0f, sq = 0.0f;
+                vec_dual_dot_f32(d_k, r0, k, q, &sk, &sq);
+                const float dj = (v[j0 + jj] - alpha * sk) * beta;
+                d_tile[jj] = dj;
+                y_out[j0 + jj] = (alpha * sq + dj * kq_dot) * out_scale;
+            }
+
+            jj = 0;
+            for (; jj + 3 < n_tile; jj += 4) {
+                float * r0 = s_transposed + (size_t) (j0 + jj + 0) * d_k;
+                float * r1 = s_transposed + (size_t) (j0 + jj + 1) * d_k;
+                float * r2 = s_transposed + (size_t) (j0 + jj + 2) * d_k;
+                float * r3 = s_transposed + (size_t) (j0 + jj + 3) * d_k;
+                const __m256 vd0 = _mm256_set1_ps(d_tile[jj + 0]);
+                const __m256 vd1 = _mm256_set1_ps(d_tile[jj + 1]);
+                const __m256 vd2 = _mm256_set1_ps(d_tile[jj + 2]);
+                const __m256 vd3 = _mm256_set1_ps(d_tile[jj + 3]);
+
+                for (int32_t i = 0; i < d_k; i += 8) {
+                    const __m256 vk = _mm256_loadu_ps(k + i);
+                    const __m256 s0 = _mm256_mul_ps(vg, _mm256_loadu_ps(r0 + i));
+                    const __m256 s1 = _mm256_mul_ps(vg, _mm256_loadu_ps(r1 + i));
+                    const __m256 s2 = _mm256_mul_ps(vg, _mm256_loadu_ps(r2 + i));
+                    const __m256 s3 = _mm256_mul_ps(vg, _mm256_loadu_ps(r3 + i));
+                    _mm256_storeu_ps(r0 + i, WUKONG_GDN_FMADD_256(vd0, vk, s0));
+                    _mm256_storeu_ps(r1 + i, WUKONG_GDN_FMADD_256(vd1, vk, s1));
+                    _mm256_storeu_ps(r2 + i, WUKONG_GDN_FMADD_256(vd2, vk, s2));
+                    _mm256_storeu_ps(r3 + i, WUKONG_GDN_FMADD_256(vd3, vk, s3));
+                }
+            }
+            for (; jj < n_tile; ++jj) {
+                float * r0 = s_transposed + (size_t) (j0 + jj) * d_k;
+                update_col_f32_to_f32(d_k, r0, r0, k, alpha, d_tile[jj]);
+            }
+        }
+        return;
+    }
+#elif WUKONG_GDN_SIMD_128
     if ((d_k % 4 == 0)) {
         const float kq_dot = vec_dot_f32(d_k, k, q);
         const __m128 vg    = _mm_set1_ps(alpha);
@@ -1953,7 +2634,9 @@ bool wukong_gdn_comp_bind_numa_heads(
 }
 
 const char * wukong_gdn_comp_active_isa_name(void) {
-#if !WUKONG_GDN_SIMD_128
+#if WUKONG_GDN_SIMD_256
+    return "256bit-AVX2+FMA3+F16C";
+#elif !WUKONG_GDN_SIMD_128
     return "scalar";
 #elif defined(__AVX__) && defined(__FMA__) && defined(__F16C__)
     return "128bit-AVX+FMA3+F16C";

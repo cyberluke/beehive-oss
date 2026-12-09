@@ -13,7 +13,9 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -65,6 +67,7 @@ struct llama_context {
     const llama_cparams & get_cparams() const;
 
     ggml_backend_sched_t get_sched() const;
+    llama_moe_cache *    get_moe_cache() const { return moe_cache.get(); }
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
@@ -434,20 +437,60 @@ private:
 
     bool sched_need_reserve = true;
 
+    enum vram_phase {
+        VRAM_PHASE_INIT    = 0,
+        VRAM_PHASE_PREFILL = 1,
+        VRAM_PHASE_DECODE  = 2,
+    };
+    vram_phase cur_vram_phase          = VRAM_PHASE_INIT;
+    uint32_t   sched_phase_max_tokens  = 0;
+    size_t     sched_prefill_gpu_bytes = 0;
+    size_t     sched_decode_gpu_bytes  = 0;
+
+    void rebalance_vram_for_phase(bool is_prefill, uint32_t max_ubatch_tokens);
+    size_t compute_auto_moe_cache_bytes() const;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
 
-    // state of sched_copy_experts, reset before each graph compute
+    // state of sched_copy_experts: per-graph tracking reset before each graph compute,
+    // plus persistent pinned host staging buffers & events kept across calls
+    struct copy_experts_backend_state {
+        static constexpr size_t kChunkBytes = 4u * 1024u * 1024u;
+        static constexpr size_t kRingSlots  = 4u;
+
+        ggml_backend_buffer_type_t host_buft = nullptr;
+        bool probed = false;
+
+        ggml_backend_buffer_ptr ids_host_buf;
+        int32_t * ids_host = nullptr;
+        size_t ids_host_cap = 0;
+        ggml_backend_event_ptr ids_event;
+
+        ggml_backend_buffer_ptr stage_buf;
+        uint8_t * stage_ptr = nullptr;
+        size_t stage_cap = 0;
+        std::array<ggml_backend_event_ptr, kRingSlots> stage_events;
+        std::array<bool, kRingSlots> stage_recorded = {};
+        size_t ring_cursor = 0;
+    };
+
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        std::unordered_map<ggml_backend_t, copy_experts_backend_state> backend_states;
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+        }
+
+        void release() {
+            reset();
+            backend_states.clear();
         }
     };
 

@@ -368,7 +368,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) <= 1 && S_v == 128 && q->ne[0] == 128,
     };
 }
 
@@ -489,7 +489,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
         args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+        if (ggml_cuda_gdn_mma_launch(ctx.pool(), ctx.device, args, stream)) {
             return;
         }
     } else if (!rep.keep && rep.st[0] == nullptr) {
@@ -502,7 +502,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+            ggml_cuda_gdn_mma_launch(ctx.pool(), ctx.device, args, stream);
             return;
         }
     }

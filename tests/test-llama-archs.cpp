@@ -207,6 +207,7 @@ static void usage(char ** argv) {
     LOG("      --test-kvarn-state-restore Run the Bee KVarN self-contained state restore regression\n");
     LOG("      --test-hybrid-iswa-kvarn Run the Bee hybrid iSWA KVarN regression\n");
     LOG("      --test-qsa-exact-tail Run the QSA body/exact mask regression\n");
+    LOG("      --test-qsa-kv-rows    Run the QSA compact kv_rows E2E parity regression\n");
 #endif
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -1287,6 +1288,101 @@ static int test_mtp_request_reset(const size_t seed) {
         throw std::runtime_error("previous-request MTP carry contaminated the new prompt's draft cache");
     }
 
+    // Multi-slot (n_seq=2) + depth >= 2 (n_max=3) + bounded h_history rollback + copy_state
+    {
+        llama_context_params tgt2_p = llama_context_default_params();
+        tgt2_p.n_ctx = 32;
+        tgt2_p.n_batch = 16;
+        tgt2_p.n_ubatch = 16;
+        tgt2_p.n_seq_max = 2;
+        llama_context_ptr ctx_tgt2(llama_init_from_model(model.get(), tgt2_p));
+        llama_context_params dft2_p = tgt2_p;
+        dft2_p.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        llama_context_ptr ctx_dft2(llama_init_from_model(model.get(), dft2_p));
+        if (!ctx_tgt2 || !ctx_dft2) {
+            throw std::runtime_error("failed to create multi-slot MTP contexts");
+        }
+
+        common_params_speculative sp2;
+        sp2.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sp2.draft.ctx_tgt = ctx_tgt2.get();
+        sp2.draft.ctx_dft = ctx_dft2.get();
+        sp2.draft.n_max = 3;
+        sp2.draft.p_min = 0.0f;
+        sp2.draft.backend_sampling = false;
+        common_speculative_ptr spec2(common_speculative_init(sp2, 2));
+        if (!spec2 || !common_speculative_adaptive_dm_supported(spec2.get()) ||
+                common_speculative_mtp_rollback_limit(spec2.get()) == 0) {
+            throw std::runtime_error("multi-slot MTP adaptive_dm or rollback_limit check failed");
+        }
+
+        // Prefill seq 0 (4 tokens, pos 0..3) and seq 1 (3 tokens, pos 0..2)
+        common_batch b_pre(ctx_tgt2.get());
+        for (int p = 0; p < 4; ++p) b_pre.add(1 + p, p, 0, true);
+        for (int p = 0; p < 3; ++p) b_pre.add(10 + p, p, 1, true);
+        if (llama_process(ctx_tgt2.get(), LLAMA_PROCESS_TYPE_DECODE, b_pre.get()) != 0 ||
+                !common_speculative_process(spec2.get(), b_pre)) {
+            throw std::runtime_error("multi-slot MTP prefill failed");
+        }
+
+        std::vector<uint8_t> state_at_pos2;
+        // Verify pos 2 hidden row was recorded in seq 0 h_history before pos 3
+        common_speculative_begin(spec2.get(), 0, { 1, 2, 3, 4 });
+        common_speculative_begin(spec2.get(), 1, { 10, 11, 12 });
+
+        llama_tokens prompt0 = { 1, 2, 3, 4 };
+        llama_tokens prompt1 = { 10, 11, 12 };
+        llama_tokens out0, out1;
+        {
+            auto & dp0 = common_speculative_get_draft_params(spec2.get(), 0);
+            dp0.drafting = true; dp0.n_max = 3; dp0.pos0 = 4; dp0.id_last = 5; dp0.prompt = &prompt0; dp0.result = &out0;
+            auto & dp1 = common_speculative_get_draft_params(spec2.get(), 1);
+            dp1.drafting = true; dp1.n_max = 3; dp1.pos0 = 3; dp1.id_last = 13; dp1.prompt = &prompt1; dp1.result = &out1;
+        }
+        common_speculative_draft(spec2.get());
+        if (out0.size() != 3 || out1.size() != 3) {
+            throw std::runtime_error("multi-slot MTP depth>=2 draft did not emit 3 tokens per slot");
+        }
+
+        // Remove speculative draft KV before verification catch-up (like server-context)
+        llama_memory_seq_rm(llama_get_memory(ctx_dft2.get()), 0, 4, -1);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft2.get()), 1, 3, -1);
+
+        // Multi-slot verification batch + partial accept (seq 0 accepts 1, seq 1 accepts 2)
+        common_batch b_ver(ctx_tgt2.get());
+        b_ver.add(5, 4, 0, true);
+        b_ver.add(out0[0], 5, 0, true);
+        b_ver.add(out0[1], 6, 0, true);
+        b_ver.add(13, 3, 1, true);
+        b_ver.add(out1[0], 4, 1, true);
+        b_ver.add(out1[1], 5, 1, true);
+        if (llama_process(ctx_tgt2.get(), LLAMA_PROCESS_TYPE_DECODE, b_ver.get()) != 0 ||
+                !common_speculative_process(spec2.get(), b_ver)) {
+            throw std::runtime_error("multi-slot MTP verify process failed");
+        }
+        common_speculative_accept(spec2.get(), 0, 1);
+        common_speculative_accept(spec2.get(), 1, 2);
+
+        // Bounded suffix rollback on seq 0 back to pos 3 (keeping pos 0..2)
+        if (!common_speculative_can_rollback(spec2.get(), 0, 3) ||
+                !common_speculative_rollback(spec2.get(), 0, 3)) {
+            throw std::runtime_error("multi-slot MTP bounded suffix rollback failed");
+        }
+        if (!common_speculative_get_state(spec2.get(), 0, state_at_pos2) ||
+                !common_speculative_copy_state(spec2.get(), 0, 1)) {
+            throw std::runtime_error("multi-slot MTP copy_state failed");
+        }
+        std::vector<uint8_t> state_dst;
+        if (!common_speculative_get_state(spec2.get(), 1, state_dst) ||
+                state_dst.size() != state_at_pos2.size() ||
+                state_dst.size() <= payload_offset + 3*sizeof(uint32_t) ||
+                std::memcmp(state_dst.data() + payload_offset,
+                            state_at_pos2.data() + payload_offset,
+                            state_dst.size() - payload_offset) != 0) {
+            throw std::runtime_error("multi-slot MTP copy_state mismatch");
+        }
+    }
+
     return 0;
 }
 
@@ -1612,6 +1708,107 @@ static int test_hybrid_iswa_kvarn(const size_t seed, const char * target_backend
         }
         printf("%s: hybrid iSWA KVarN reservation, prefill and ring decode passed\n", llama_arch_name(arch));
     }
+    return 0;
+}
+
+static int test_qsa_kv_rows_e2e(const size_t seed) {
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+
+    tensor_data_params data = { seed, 0.1f };
+    const auto prefill_tokens = get_tokens(128, 128, seed + 1);
+    const auto decode_tokens  = get_tokens(4,   128, seed + 2);
+
+    struct qsa_profile {
+        const char * name;
+        ggml_type type;
+        bool kvarn;
+        uint32_t tail_tokens;
+    };
+    const qsa_profile profiles[] = {
+        { "F16",         GGML_TYPE_F16,  false, 0  },
+        { "Q8_0",        GGML_TYPE_Q8_0, false, 0  },
+        { "KVarN4",      GGML_TYPE_F16,  true,  0  },
+        { "KVarN4+Tail", GGML_TYPE_F16,  true,  64 },
+        { "F16+Tail",    GGML_TYPE_F16,  false, 64 },
+    };
+
+    std::vector<std::pair<const char *, ggml_backend_dev_t>> targets;
+    targets.push_back({ "CPU", ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) });
+    if (auto * gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        targets.push_back({ "GPU", gpu_dev });
+    }
+
+    for (const auto & [dev_label, dev] : targets) {
+        if (!dev) {
+            continue;
+        }
+        auto mp = llama_model_default_params();
+        ggml_backend_dev_t devices[] = { dev, nullptr };
+        mp.devices = devices;
+        mp.n_gpu_layers = (dev_label[0] == 'G') ? 99 : 0;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &data, mp));
+        if (!model) {
+            throw std::runtime_error("failed to create QSA kv_rows E2E model");
+        }
+
+        for (const auto & p : profiles) {
+            std::vector<float> ref_logits;
+            for (bool disable_kv_rows : { true, false }) {
+#ifdef _WIN32
+                _putenv_s("LLAMA_KV_ROWS_DISABLE", disable_kv_rows ? "1" : "");
+#else
+                if (disable_kv_rows) { setenv("LLAMA_KV_ROWS_DISABLE", "1", 1); } else { unsetenv("LLAMA_KV_ROWS_DISABLE"); }
+#endif
+                auto cp = llama_context_default_params();
+                cp.n_ctx = 512;
+                cp.n_batch = 128;
+                cp.n_ubatch = 64;
+                cp.n_threads = cp.n_threads_batch = 2;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.kv_unified = true;
+                cp.offload_kqv = (dev_label[0] == 'G');
+                cp.type_k = cp.type_v = p.type;
+                cp.kv_tail_tokens = p.tail_tokens;
+                cp.kv_tail_type = GGML_TYPE_F16;
+                if (p.kvarn) {
+                    cp.kvarn = llama_kvarn_params_for_type(LLAMA_KVARN_K4V4_G128);
+                }
+
+                llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+                if (!ctx) {
+                    throw std::runtime_error("failed to create QSA kv_rows E2E context");
+                }
+                kvarn_restore_decode(ctx.get(), prefill_tokens, 0, 0);
+                std::vector<float> dec_logits;
+                for (size_t i = 0; i < decode_tokens.size(); ++i) {
+                    auto l = kvarn_restore_decode(ctx.get(), { decode_tokens[i] }, llama_pos(128 + i), 0);
+                    dec_logits.insert(dec_logits.end(), l.begin(), l.end());
+                }
+                if (disable_kv_rows) {
+                    ref_logits = std::move(dec_logits);
+                } else {
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < dec_logits.size(); ++i) {
+                        if (!std::isfinite(dec_logits[i])) {
+                            throw std::runtime_error("QSA kv_rows E2E logits are non-finite");
+                        }
+                        max_err = std::max(max_err, std::abs(dec_logits[i] - ref_logits[i]));
+                    }
+                    std::fprintf(stderr, "QSA E2E [%s %-11s] max_abs_err=%.6g NMSE=%.6g\n",
+                            dev_label, p.name, max_err, nmse(ref_logits, dec_logits));
+                    if (max_err > 1.0e-3f) {
+                        throw std::runtime_error("QSA kv_rows E2E logits diverged > 1e-3");
+                    }
+                }
+            }
+        }
+    }
+#ifdef _WIN32
+    _putenv_s("LLAMA_KV_ROWS_DISABLE", "");
+#else
+    unsetenv("LLAMA_KV_ROWS_DISABLE");
+#endif
     return 0;
 }
 
@@ -2872,6 +3069,7 @@ int main(int argc, char ** argv) {
     bool test_kvarn_restore = false;
     bool test_hybrid_kvarn = false;
     bool test_qsa_tail = false;
+    bool test_qsa_kv_rows = false;
 #endif
     bool kv_shift = false;
 
@@ -2956,6 +3154,8 @@ int main(int argc, char ** argv) {
             test_hybrid_kvarn = true;
         } else if (strcmp(argv[i], "--test-qsa-exact-tail") == 0) {
             test_qsa_tail = true;
+        } else if (strcmp(argv[i], "--test-qsa-kv-rows") == 0) {
+            test_qsa_kv_rows = true;
 #endif
         } else if (strcmp(argv[i], "--rpc") == 0) {
             if (i + 1 < argc) {
@@ -3005,6 +3205,9 @@ int main(int argc, char ** argv) {
         }
         if (test_qsa_tail) {
             return test_qsa_exact_tail(seed);
+        }
+        if (test_qsa_kv_rows) {
+            return test_qsa_kv_rows_e2e(seed);
         }
 #endif
         if (!out.empty()) {

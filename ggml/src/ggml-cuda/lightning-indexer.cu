@@ -3,6 +3,10 @@
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "lightning-indexer-louver.cuh"
+
+#include <cstdlib>
+#include <mutex>
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -501,6 +505,225 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+// Transposed-head Ozaki 3xFP16 Tensor Core kernel (sm_80+) for N_HEAD == 4, N_EMBD == 128.
+// 4 warps = 4 indexer heads, packing TC_QT=16 queries on M, TC_NB=32 keys/tile x TC_ITER=8 tiles/CTA (256 keys/CTA),
+// K=128 {kh, kl} packed into 16 KiB XOR-swizzled SMEM, 3 m16n8k16 steps (aq_hi*kl + aq_hi*kh + aq_lo*kh) into
+// separate acc_lo / acc_hi -> ~22-bit mantissa precision at 2x SM89 TF32 Tensor Core rate.
+static constexpr int OZAKI_TC_QT   = 16;
+static constexpr int OZAKI_TC_NB   = 32;
+static constexpr int OZAKI_TC_ITER = 8;
+static constexpr int OZAKI_IDX_DIM = 128;
+static constexpr int OZAKI_N_HEAD  = 4;
+static constexpr float OZAKI_F16_SCALE     = 2048.0f;
+static constexpr float OZAKI_F16_INV_SCALE = 1.0f / 2048.0f;
+
+static __device__ __forceinline__ void pack_ozaki_fp16x2(float a, float b, uint32_t & hi, uint32_t & lo) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    uint32_t h;
+    float ha, hb;
+    asm("{\n\t"
+        "  .reg .b16 h0, h1;\n\t"
+        "  cvt.rn.f16x2.f32 %0, %4, %3;\n\t"
+        "  mov.b32 {h0, h1}, %0;\n\t"
+        "  cvt.f32.f16 %1, h0;\n\t"
+        "  cvt.f32.f16 %2, h1;\n\t"
+        "}"
+        : "=r"(h), "=f"(ha), "=f"(hb)
+        : "f"(a), "f"(b));
+    const float ra = (fabsf(ha) <= 65504.0f) ? (a - ha) * OZAKI_F16_SCALE : 0.0f;
+    const float rb = (fabsf(hb) <= 65504.0f) ? (b - hb) * OZAKI_F16_SCALE : 0.0f;
+    uint32_t l;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(l) : "f"(ra), "f"(rb));
+    hi = h;
+    lo = l;
+#else
+    GGML_UNUSED_VARS(a, b);
+    hi = 0u;
+    lo = 0u;
+#endif
+}
+
+static __device__ __forceinline__ void ozaki_mma_f16_k16(
+        float * c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED_VARS(c, a0, a1, a2, a3, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+union OzakiSmem {
+    uint2 sK[OZAKI_TC_NB][OZAKI_IDX_DIM / 2];                       // 16,384 B (full K=128 {kh, kl} f16x2)
+    float red[OZAKI_N_HEAD][OZAKI_TC_QT][OZAKI_TC_NB + 8];          // 10,240 B (stride 40 -> 0-way bank conflicts)
+};
+
+template <ggml_type TYPE_K>
+static __global__ void __launch_bounds__(128, 3) lightning_indexer_kernel_ozaki_fp16x3(
+        const float * __restrict__ Q, const char * __restrict__ K, const float * __restrict__ W, const half * __restrict__ M,
+        float * __restrict__ dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
+    __shared__ __align__(16) OzakiSmem U;
+    const int t   = threadIdx.x;
+    const int lane = t & 31;
+    const int h    = t >> 5;   // warp id = indexer head 0..3
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+
+    const int64_t b_first  = (int64_t) blockIdx.x * OZAKI_TC_ITER * OZAKI_TC_NB;
+    const int64_t q0       = (int64_t) blockIdx.y * OZAKI_TC_QT;
+    const int     i_stream = blockIdx.z;
+
+    if (b_first >= n_kv || q0 >= n_batch) {
+        return;
+    }
+
+    const int64_t row_a = q0 + gid;
+    const int64_t row_b = q0 + gid + 8;
+    const bool    ra    = row_a < n_batch;
+    const bool    rb    = row_b < n_batch;
+
+    const float w_a = ra ? ((const float *) ((const char *) W + row_a * nbw1 + i_stream * nbw3))[h] : 0.0f;
+    const float w_b = rb ? ((const float *) ((const char *) W + row_b * nbw1 + i_stream * nbw3))[h] : 0.0f;
+
+    uint32_t aq_hi[8][4], aq_lo[8][4];
+    {
+        const float2 * qa2 = reinterpret_cast<const float2 *>((const char *) Q + h * nbq1 + (ra ? row_a : 0) * nbq2 + i_stream * nbq3);
+        const float2 * qb2 = reinterpret_cast<const float2 *>((const char *) Q + h * nbq1 + (rb ? row_b : 0) * nbq2 + i_stream * nbq3);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float2 va0 = ra ? qa2[8 * s + tig]     : make_float2(0.0f, 0.0f);
+            const float2 vb0 = rb ? qb2[8 * s + tig]     : make_float2(0.0f, 0.0f);
+            const float2 va1 = ra ? qa2[8 * s + 4 + tig] : make_float2(0.0f, 0.0f);
+            const float2 vb1 = rb ? qb2[8 * s + 4 + tig] : make_float2(0.0f, 0.0f);
+            pack_ozaki_fp16x2(va0.x, va0.y, aq_hi[s][0], aq_lo[s][0]);
+            pack_ozaki_fp16x2(vb0.x, vb0.y, aq_hi[s][1], aq_lo[s][1]);
+            pack_ozaki_fp16x2(va1.x, va1.y, aq_hi[s][2], aq_lo[s][2]);
+            pack_ozaki_fp16x2(vb1.x, vb1.y, aq_hi[s][3], aq_lo[s][3]);
+        }
+    }
+
+    for (int it = 0; it < OZAKI_TC_ITER; ++it) {
+        const int64_t b0 = b_first + (int64_t) it * OZAKI_TC_NB;
+        if (b0 >= n_kv) {
+            break;
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int i = t; i < OZAKI_TC_NB * (OZAKI_IDX_DIM / 4); i += 128) {
+            const int r = i >> 5;
+            const int c = i & 31;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (b0 + r < n_kv) {
+                const char * k_row = K + (b0 + r) * nbk2 + i_stream * nbk3;
+                if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    v = reinterpret_cast<const float4 *>(k_row)[c];
+                } else if constexpr (TYPE_K == GGML_TYPE_F16) {
+                    const half2 h0 = reinterpret_cast<const half2 *>(k_row)[2 * c + 0];
+                    const half2 h1 = reinterpret_cast<const half2 *>(k_row)[2 * c + 1];
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    v = make_float4(f0.x, f0.y, f1.x, f1.y);
+                } else {
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                    dequantize_k(k_row, &v, c * 4);
+                }
+            }
+            uint32_t kh0, kl0, kh1, kl1;
+            pack_ozaki_fp16x2(v.x, v.y, kh0, kl0);
+            pack_ozaki_fp16x2(v.z, v.w, kh1, kl1);
+            const bool is_lo = (c & 2) != 0;
+            const uint32_t recv0 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, is_lo ? kh0 : kl0, 2);
+            const uint32_t recv1 = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, is_lo ? kh1 : kl1, 2);
+            const uint4 packed = is_lo ? make_uint4(recv0, kl0, recv1, kl1) : make_uint4(kh0, recv0, kh1, recv1);
+            const int col_swz = (2 * c) ^ ((r & 3) << 2);
+            *reinterpret_cast<uint4 *>(&U.sK[r][col_swz]) = packed;
+        }
+        __syncthreads();
+
+        float acc_hi[4][4], acc_lo[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            acc_hi[n][0] = acc_hi[n][1] = acc_hi[n][2] = acc_hi[n][3] = 0.0f;
+            acc_lo[n][0] = acc_lo[n][1] = acc_lo[n][2] = acc_lo[n][3] = 0.0f;
+        }
+
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int c_hi = (8 * s + tig) ^ ((gid & 3) << 2);
+            const int c_lo = c_hi ^ 4;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint2 * kr = &U.sK[n * 8 + gid][0];
+                const uint2 kh = kr[c_hi];
+                const uint2 kl = kr[c_lo];
+                ozaki_mma_f16_k16(acc_lo[n], aq_hi[s][0], aq_hi[s][1], aq_hi[s][2], aq_hi[s][3], kl.x, kl.y);
+                ozaki_mma_f16_k16(acc_hi[n], aq_hi[s][0], aq_hi[s][1], aq_hi[s][2], aq_hi[s][3], kh.x, kh.y);
+                ozaki_mma_f16_k16(acc_lo[n], aq_lo[s][0], aq_lo[s][1], aq_lo[s][2], aq_lo[s][3], kh.x, kh.y);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            const float v0 = fmaf(acc_lo[n][0], OZAKI_F16_INV_SCALE, acc_hi[n][0]);
+            const float v1 = fmaf(acc_lo[n][1], OZAKI_F16_INV_SCALE, acc_hi[n][1]);
+            const float v2 = fmaf(acc_lo[n][2], OZAKI_F16_INV_SCALE, acc_hi[n][2]);
+            const float v3 = fmaf(acc_lo[n][3], OZAKI_F16_INV_SCALE, acc_hi[n][3]);
+            *reinterpret_cast<float2 *>(&U.red[h][gid][c])     = make_float2(fmaxf(v0, 0.0f) * w_a, fmaxf(v1, 0.0f) * w_a);
+            *reinterpret_cast<float2 *>(&U.red[h][gid + 8][c]) = make_float2(fmaxf(v2, 0.0f) * w_b, fmaxf(v3, 0.0f) * w_b);
+        }
+        __syncthreads();
+
+        for (int e = t; e < OZAKI_TC_QT * OZAKI_TC_NB; e += 128) {
+            const int r = e >> 5;
+            const int c = e & 31;
+            const int64_t i_batch = q0 + r;
+            const int64_t i_kv    = b0 + c;
+            if (i_batch < n_batch && i_kv < n_kv) {
+                const float score = U.red[0][r][c] + U.red[1][r][c] + U.red[2][r][c] + U.red[3][r][c];
+                const half  * m_base   = (const half *) ((const char *) M + i_batch * nbm1 + (i_stream % nem3) * nbm3);
+                float       * dst_base = (float *) ((char *) dst + i_batch * nb1 + i_stream * nb3);
+                dst_base[i_kv] = score + __half2float(m_base[i_kv]);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv,
+        nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+    NO_DEVICE_CODE;
+#endif
+}
+
+#define LIGHTNING_INDEXER_OZAKI_CASE(K, type_K)                                             \
+    if (K->type == (type_K)) {                                                              \
+        lightning_indexer_kernel_ozaki_fp16x3<type_K><<<grid, block, 0, ctx.stream()>>>(    \
+            q_d, k_d, w_d, m_d, dst_d,                                                      \
+            n_stream, n_batch, n_kv,                                                        \
+            nb1, nb2, nb3,                                                                  \
+            nbq1, nbq2, nbq3,                                                               \
+            nbk1, nbk2, nbk3,                                                               \
+            nbw1, nbw2, nbw3,                                                               \
+            nbm1, nbm2, nbm3,                                                               \
+            nem3                                                                            \
+        );                                                                                  \
+    } else
+
+static const void * ggml_cuda_lightning_indexer_louver_get_or_build(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * k);
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -549,6 +772,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+    // P6: Conservative Louver-style group upper-bound pruning when opted in (or auto threshold if beneficial).
+    const int n_top_hint = ggml_get_op_params_i32(dst, 0);
+    const char * louver_env = std::getenv("BEEHIVE_INDEXER_LOUVER");
+    const bool louver_force = louver_env != nullptr && std::atoi(louver_env) > 0;
+    const bool louver_off   = louver_env != nullptr && std::atoi(louver_env) == 0;
+    if (!louver_off && louver_force && n_top_hint > 0) {
+        const char * cache_env = std::getenv("BEEHIVE_INDEXER_LOUVER_CACHE");
+        const void * cached_bounds = nullptr;
+        if (cache_env != nullptr && std::atoi(cache_env) > 0) {
+            cached_bounds = ggml_cuda_lightning_indexer_louver_get_or_build(ctx, k);
+        }
+        if (ggml_cuda_lightning_indexer_louver_exec(ctx, dst, cached_bounds, n_top_hint)) {
+            return;
+        }
+    }
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
@@ -658,6 +897,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
+    } else if (n_embd == 128 && n_head == 4 && ampere_mma_available(cc) && n_batch >= 4) {
+        // SM80+ transposed-head Ozaki 3xFP16 Tensor Core path (4 warps = 4 heads, 16 queries x 256 keys/CTA).
+        dim3 block(128, 1, 1);
+        const int num_kv_blocks    = (n_kv + (OZAKI_TC_ITER * OZAKI_TC_NB) - 1) / (OZAKI_TC_ITER * OZAKI_TC_NB);
+        const int num_batch_blocks = (n_batch + OZAKI_TC_QT - 1) / OZAKI_TC_QT;
+        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_F16)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_Q4_0)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_Q4_1)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_Q5_0)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_Q5_1)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_Q8_0)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_BF16)
+        LIGHTNING_INDEXER_OZAKI_CASE(k, GGML_TYPE_F32)
+        GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
@@ -753,4 +1008,342 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         default:
             return false;
     }
+}
+
+size_t ggml_cuda_lightning_indexer_louver_bounds_bytes(int64_t n_kv, int64_t n_stream) {
+    const int64_t n_groups = (n_kv + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE;
+    return (size_t) n_stream * n_groups * sizeof(ggml_cuda_louver_group_bound);
+}
+
+template <ggml_type TYPE_K>
+static void louver_build_bounds_typed(
+        cudaStream_t stream,
+        const ggml_tensor * k,
+        ggml_cuda_louver_group_bound * bounds_out,
+        int64_t start_group,
+        int64_t end_group) {
+    const int64_t n_kv     = k->ne[2];
+    const int64_t n_stream = k->ne[3];
+    const int64_t n_groups = (n_kv + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE;
+    const int64_t g0       = std::max<int64_t>(0, start_group);
+    const int64_t g1       = std::min<int64_t>(n_groups, end_group);
+    const int64_t n_range  = g1 - g0;
+    if (n_range <= 0 || n_stream <= 0) {
+        return;
+    }
+    louver_build_bounds_kernel<TYPE_K><<<dim3((uint32_t) n_range, (uint32_t) n_stream, 1), dim3(32, 4, 1), 0, stream>>>(
+        (const char *) k->data, bounds_out, n_kv, n_groups, g0, k->nb[2], k->nb[3]);
+}
+
+void ggml_cuda_lightning_indexer_louver_build_bounds_range(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k,
+        void * bounds_out,
+        int64_t start_group,
+        int64_t end_group) {
+    GGML_ASSERT(k != nullptr && k->ne[0] == GGML_CUDA_LOUVER_EMBD && k->ne[1] == 1);
+    GGML_ASSERT(k->nb[0] == ggml_type_size(k->type));
+    auto * dst = (ggml_cuda_louver_group_bound *) bounds_out;
+    switch (k->type) {
+        case GGML_TYPE_F32:  louver_build_bounds_typed<GGML_TYPE_F32> (ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_F16:  louver_build_bounds_typed<GGML_TYPE_F16> (ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_BF16: louver_build_bounds_typed<GGML_TYPE_BF16>(ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_Q8_0: louver_build_bounds_typed<GGML_TYPE_Q8_0>(ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_Q5_1: louver_build_bounds_typed<GGML_TYPE_Q5_1>(ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_Q5_0: louver_build_bounds_typed<GGML_TYPE_Q5_0>(ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_Q4_1: louver_build_bounds_typed<GGML_TYPE_Q4_1>(ctx.stream(), k, dst, start_group, end_group); break;
+        case GGML_TYPE_Q4_0: louver_build_bounds_typed<GGML_TYPE_Q4_0>(ctx.stream(), k, dst, start_group, end_group); break;
+        default: GGML_ABORT("unsupported K type for louver bounds");
+    }
+}
+
+void ggml_cuda_lightning_indexer_louver_build_bounds(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k,
+        void * bounds_out) {
+    const int64_t n_groups = (k->ne[2] + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE;
+    ggml_cuda_lightning_indexer_louver_build_bounds_range(ctx, k, bounds_out, 0, n_groups);
+}
+
+namespace {
+struct LouverBoundsSlot {
+    int         device     = -1;
+    const void * k_data    = nullptr;
+    ggml_type   k_type     = GGML_TYPE_COUNT;
+    int64_t     n_stream   = 0;
+    size_t      nb2        = 0;
+    size_t      nb3        = 0;
+    int64_t     built_n_kv = 0;
+    void *      d_bounds   = nullptr;
+    size_t      cap_bytes  = 0;
+    uint64_t    lru_tick   = 0;
+};
+
+static constexpr int LOUVER_BOUNDS_CACHE_SLOTS = 64;
+static std::mutex g_louver_cache_mutex;
+static LouverBoundsSlot g_louver_cache[LOUVER_BOUNDS_CACHE_SLOTS];
+static uint64_t g_louver_cache_tick = 0;
+} // namespace
+
+void ggml_cuda_lightning_indexer_louver_invalidate(int device, const void * k_data) {
+    std::lock_guard<std::mutex> lock(g_louver_cache_mutex);
+    for (int i = 0; i < LOUVER_BOUNDS_CACHE_SLOTS; ++i) {
+        LouverBoundsSlot & s = g_louver_cache[i];
+        if (s.device == device && (k_data == nullptr || s.k_data == k_data)) {
+            s.k_data = nullptr;
+            s.built_n_kv = 0;
+        }
+    }
+}
+
+static const void * ggml_cuda_lightning_indexer_louver_get_or_build(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * k) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+
+    const int64_t n_kv     = k->ne[2];
+    const int64_t n_stream = k->ne[3];
+    const int64_t n_groups = (n_kv + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE;
+    const size_t  need_bytes = ggml_cuda_lightning_indexer_louver_bounds_bytes(n_kv, n_stream);
+    if (need_bytes == 0) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(g_louver_cache_mutex);
+    const uint64_t tick = ++g_louver_cache_tick;
+
+    int match_idx = -1;
+    int empty_idx = -1;
+    int lru_idx   = 0;
+    for (int i = 0; i < LOUVER_BOUNDS_CACHE_SLOTS; ++i) {
+        const LouverBoundsSlot & s = g_louver_cache[i];
+        if (s.device == ctx.device && s.k_data == k->data) {
+            match_idx = i;
+            break;
+        }
+        if (s.d_bounds == nullptr && empty_idx < 0) {
+            empty_idx = i;
+        }
+        if (s.lru_tick < g_louver_cache[lru_idx].lru_tick) {
+            lru_idx = i;
+        }
+    }
+
+    const int idx = (match_idx >= 0) ? match_idx : (empty_idx >= 0 ? empty_idx : lru_idx);
+    LouverBoundsSlot & slot = g_louver_cache[idx];
+    slot.lru_tick = tick;
+
+    const bool same_layout =
+        match_idx >= 0 &&
+        slot.k_type   == k->type &&
+        slot.n_stream == n_stream &&
+        slot.nb2      == k->nb[2] &&
+        slot.nb3      == k->nb[3] &&
+        n_kv          >= slot.built_n_kv;
+
+    if (slot.cap_bytes < need_bytes) {
+        if (slot.d_bounds != nullptr) {
+            ggml_cuda_set_device(slot.device);
+            CUDA_CHECK(cudaFree(slot.d_bounds));
+            slot.d_bounds = nullptr;
+            slot.cap_bytes = 0;
+        }
+        ggml_cuda_set_device(ctx.device);
+        // Reserve 1.5x headroom rounded up to 64 groups so append-only decode doesn't reallocate every step.
+        const int64_t alloc_groups = std::max<int64_t>(n_groups, (n_groups * 3) / 2);
+        const size_t  alloc_bytes  = (size_t) n_stream * alloc_groups * sizeof(ggml_cuda_louver_group_bound);
+        CUDA_CHECK(cudaMalloc(&slot.d_bounds, alloc_bytes));
+        slot.cap_bytes = alloc_bytes;
+        slot.built_n_kv = 0;
+    }
+
+    int64_t start_group = 0;
+    if (same_layout && slot.built_n_kv > 0) {
+        if (n_kv == slot.built_n_kv) {
+            return slot.d_bounds;
+        }
+        // Only rebuild from the previous tail group (partial 64-key group) to the new end.
+        start_group = (slot.built_n_kv - 1) / GGML_CUDA_LOUVER_GROUP_SIZE;
+    }
+
+    slot.device     = ctx.device;
+    slot.k_data     = k->data;
+    slot.k_type     = k->type;
+    slot.n_stream   = n_stream;
+    slot.nb2        = k->nb[2];
+    slot.nb3        = k->nb[3];
+    slot.built_n_kv = n_kv;
+
+    ggml_cuda_lightning_indexer_louver_build_bounds_range(ctx, k, slot.d_bounds, start_group, n_groups);
+    return slot.d_bounds;
+}
+
+template <int N_HEAD>
+static bool louver_exec_head(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const ggml_cuda_louver_group_bound * cached_bounds,
+        int n_top,
+        bool is_mma_guard) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    const int n_batch  = (int) q->ne[2];
+    const int n_stream = (int) q->ne[3];
+    const int64_t n_kv = k->ne[2];
+
+#define LOUVER_DISPATCH_K(type_k) \
+    louver_launch_typed<N_HEAD, type_k>( \
+        ctx.pool(), ctx.stream(), \
+        (const float *) q->data, (const char *) k->data, \
+        (const float *) w->data, (const half *) m->data, \
+        (float *) dst->data, cached_bounds, \
+        n_stream, n_batch, n_kv, n_top, is_mma_guard, \
+        dst->nb[1], dst->nb[3], \
+        q->nb[1], q->nb[2], q->nb[3], \
+        k->nb[2], k->nb[3], \
+        w->nb[1], w->nb[3], \
+        m->nb[1], m->nb[3], \
+        m->ne[3]); \
+    return true
+
+    switch (k->type) {
+        case GGML_TYPE_F32:  LOUVER_DISPATCH_K(GGML_TYPE_F32);
+        case GGML_TYPE_F16:  LOUVER_DISPATCH_K(GGML_TYPE_F16);
+        case GGML_TYPE_BF16: LOUVER_DISPATCH_K(GGML_TYPE_BF16);
+        case GGML_TYPE_Q8_0: LOUVER_DISPATCH_K(GGML_TYPE_Q8_0);
+        case GGML_TYPE_Q5_1: LOUVER_DISPATCH_K(GGML_TYPE_Q5_1);
+        case GGML_TYPE_Q5_0: LOUVER_DISPATCH_K(GGML_TYPE_Q5_0);
+        case GGML_TYPE_Q4_1: LOUVER_DISPATCH_K(GGML_TYPE_Q4_1);
+        case GGML_TYPE_Q4_0: LOUVER_DISPATCH_K(GGML_TYPE_Q4_0);
+        default: return false;
+    }
+#undef LOUVER_DISPATCH_K
+}
+
+bool ggml_cuda_lightning_indexer_louver_exec(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const void * cached_bounds,
+        int n_top) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    if (q->ne[0] != GGML_CUDA_LOUVER_EMBD || k->ne[1] != 1 || n_top <= 0) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+            m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n_kv = k->ne[2];
+    const int n_groups = (int) ((n_kv + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE);
+    const int m_pilot = min(n_groups, max(2 * ((n_top + GGML_CUDA_LOUVER_GROUP_SIZE - 1) / GGML_CUDA_LOUVER_GROUP_SIZE) + 8, 24));
+    if (n_groups <= m_pilot || n_top >= n_kv) {
+        return false;
+    }
+    const int n_head = (int) q->ne[1];
+    const int n_batch = (int) q->ne[2];
+    if (n_batch > 8) {
+        return false;
+    }
+
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    const bool is_mma = (n_head >= 16) &&
+        (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) &&
+        k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16;
+
+    const auto * bounds_ptr = (const ggml_cuda_louver_group_bound *) cached_bounds;
+    switch (n_head) {
+        case 4:  return louver_exec_head<4> (ctx, dst, bounds_ptr, n_top, is_mma);
+        case 16: return louver_exec_head<16>(ctx, dst, bounds_ptr, n_top, is_mma);
+        case 32: return louver_exec_head<32>(ctx, dst, bounds_ptr, n_top, is_mma);
+        case 64: return louver_exec_head<64>(ctx, dst, bounds_ptr, n_top, is_mma);
+        default: return false;
+    }
+}
+
+#include "ggml-backend-impl.h"
+
+extern "C" bool ggml_cuda_lightning_indexer_louver_bench_cached(
+        ggml_backend_t backend,
+        struct ggml_tensor * dst,
+        int n_top,
+        int n_warmup,
+        int n_iters,
+        double * out_build_ms,
+        double * out_query_ms,
+        double * out_onthefly_ms) {
+    if (!backend || !backend->context || !dst || dst->op != GGML_OP_LIGHTNING_INDEXER) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream();
+
+    const ggml_tensor * k = dst->src[1];
+    const size_t bounds_bytes = ggml_cuda_lightning_indexer_louver_bounds_bytes(k->ne[2], k->ne[3]);
+    void * d_bounds = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_bounds, bounds_bytes));
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    ggml_cuda_lightning_indexer_louver_build_bounds(*ctx, k, d_bounds);
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float build_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&build_ms, ev0, ev1));
+
+    for (int i = 0; i < n_warmup; ++i) {
+        if (!ggml_cuda_lightning_indexer_louver_exec(*ctx, dst, d_bounds, n_top)) {
+            cudaFree(d_bounds);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            return false;
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    for (int i = 0; i < n_iters; ++i) {
+        ggml_cuda_lightning_indexer_louver_exec(*ctx, dst, d_bounds, n_top);
+    }
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float query_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&query_ms, ev0, ev1));
+
+    for (int i = 0; i < n_warmup; ++i) {
+        ggml_cuda_lightning_indexer_louver_exec(*ctx, dst, nullptr, n_top);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    for (int i = 0; i < n_iters; ++i) {
+        ggml_cuda_lightning_indexer_louver_exec(*ctx, dst, nullptr, n_top);
+    }
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float onthefly_ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&onthefly_ms, ev0, ev1));
+
+    if (out_build_ms)    { *out_build_ms    = (double) build_ms; }
+    if (out_query_ms)    { *out_query_ms    = (double) query_ms / n_iters; }
+    if (out_onthefly_ms) { *out_onthefly_ms = (double) onthefly_ms / n_iters; }
+
+    CUDA_CHECK(cudaFree(d_bounds));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    return true;
 }

@@ -29,6 +29,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -3147,14 +3148,60 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value");
+        "GPU cache size in MiB for the MoE experts kept in the CPU, or 'auto' to fill remaining VRAM minus headroom (default: 0, disabled)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.moe_cache_size = LLAMA_MOE_CACHE_SIZE_AUTO;
+                return;
             }
-            params.moe_cache_size = (size_t) value*1024*1024;
+            char * end = nullptr;
+            const long long v = std::strtoll(value.c_str(), &end, 10);
+            if (value.empty() || end == value.c_str() || *end != '\0' || v < 0) {
+                throw std::invalid_argument("invalid value for --moe-cache-mib");
+            }
+            params.moe_cache_size = (size_t) v * 1024 * 1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-elastic"}, "[auto|on|off]",
+        "elastic CUDA VMM MoE cache shrink/expand across prefill/decode ('auto', 'on', or 'off', default: 'auto')",
+        [](common_params & params, const std::string & value) {
+            std::string env_val;
+            if (value == "auto") {
+                params.moe_cache_elastic = -1;
+                env_val = "auto";
+            } else if (is_truthy(value)) {
+                params.moe_cache_elastic = 1;
+                env_val = "on";
+            } else if (is_falsey(value)) {
+                params.moe_cache_elastic = 0;
+                env_val = "off";
+            } else {
+                throw std::invalid_argument("invalid value for --moe-cache-elastic");
+            }
+#ifdef _WIN32
+            _putenv_s("BEEHIVE_MOE_CACHE_ELASTIC", env_val.c_str());
+#else
+            setenv("BEEHIVE_MOE_CACHE_ELASTIC", env_val.c_str(), 1);
+#endif
+        }
+    ).set_env("BEEHIVE_MOE_CACHE_ELASTIC"));
+    add_opt(common_arg(
+        {"--vram-headroom-mib"}, "N",
+        string_format("reserved GPU VRAM headroom in MiB for WDDM/runtime stability (default: %u)", params.vram_headroom_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value for --vram-headroom-mib");
+            }
+            params.vram_headroom_mib = (uint32_t) value;
+            const std::string val_str = std::to_string(params.vram_headroom_mib);
+#ifdef _WIN32
+            _putenv_s("BEEHIVE_VRAM_HEADROOM_MIB", val_str.c_str());
+#else
+            setenv("BEEHIVE_VRAM_HEADROOM_MIB", val_str.c_str(), 1);
+#endif
+        }
+    ).set_env("BEEHIVE_VRAM_HEADROOM_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
@@ -3166,6 +3213,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_cpu_share = share;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--kv-resident"}, "N",
+        string_format("QSA tiered KV cache resident token budget in VRAM; 0 keeps the full KV cache in VRAM (default: %u)", params.kv_resident),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident = (uint32_t) value;
+            const std::string val_str = std::to_string(params.kv_resident);
+#ifdef _WIN32
+            _putenv_s("BEEHIVE_KV_RESIDENT", val_str.c_str());
+#else
+            setenv("BEEHIVE_KV_RESIDENT", val_str.c_str(), 1);
+#endif
+        }
+    ).set_env("BEEHIVE_KV_RESIDENT"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

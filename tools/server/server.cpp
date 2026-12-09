@@ -12,6 +12,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
+#include "mtmd.h"
 
 #include <algorithm>
 #include <atomic>
@@ -455,6 +456,65 @@ static int server_run_download(common_params & params, server_role & role) {
     return 0;
 }
 
+static size_t sum_mmproj_memory_bytes(const std::map<ggml_backend_dev_t, size_t> & mmproj_mem) {
+    size_t total = 0;
+    for (const auto & [dev, size] : mmproj_mem) {
+        (void) dev;
+        total += size;
+    }
+    return total;
+}
+
+static void add_mmproj_memory_rows(
+        std::vector<common_memory_breakdown_row> & rows,
+        const std::map<ggml_backend_dev_t, size_t> & mmproj_mem) {
+    for (const auto & [dev, size] : mmproj_mem) {
+        if (size == 0) {
+            continue;
+        }
+        if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            auto it = std::find_if(rows.begin(), rows.end(), [](const common_memory_breakdown_row & r) {
+                return r.kind == common_memory_breakdown_row::HOST;
+            });
+            if (it != rows.end()) {
+                it->model += size;
+            } else {
+                common_memory_breakdown_row row;
+                row.kind  = common_memory_breakdown_row::HOST;
+                row.name  = "Host";
+                row.model = size;
+                rows.push_back(std::move(row));
+            }
+            continue;
+        }
+
+        const char * dev_name_cstr = ggml_backend_dev_name(dev);
+        const std::string dev_name = dev_name_cstr ? dev_name_cstr : "";
+        auto it = std::find_if(rows.begin(), rows.end(), [&](const common_memory_breakdown_row & r) {
+            return r.kind == common_memory_breakdown_row::DEVICE && r.name == dev_name;
+        });
+        if (it != rows.end()) {
+            it->model += size;
+        } else {
+            common_memory_breakdown_row row;
+            row.kind = common_memory_breakdown_row::DEVICE;
+            row.name = dev_name;
+            const char * desc = ggml_backend_dev_description(dev);
+            row.description = desc ? desc : "";
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            row.free  = free;
+            row.total = total;
+            row.model = size;
+            auto host_it = std::find_if(rows.begin(), rows.end(), [](const common_memory_breakdown_row & r) {
+                return r.kind != common_memory_breakdown_row::DEVICE;
+            });
+            rows.insert(host_it, std::move(row));
+        }
+    }
+}
+
 //
 // measure worker: a child of the router, reports the memory a model needs without loading it
 //
@@ -470,18 +530,66 @@ static int server_run_measure(common_params & params, server_role & role, common
 
     const std::string model_name = params.model.get_name();
 
-    // TODO: mmproj is not in llama_get_memory_breakdown, a multimodal model is underestimated
     json payload;
     try {
+        std::map<ggml_backend_dev_t, size_t> mmproj_mem;
+        size_t mmproj_bytes = 0;
+        if (!params.no_mmproj && !params.mmproj.path.empty()) {
+            mtmd_context_params mparams = mtmd_context_params_default();
+            mparams.use_gpu          = params.mmproj_use_gpu;
+            mparams.device           = params.mmproj_device;
+            mparams.print_timings    = false;
+            mparams.n_threads        = params.cpuparams.n_threads;
+            mparams.flash_attn_type  = params.flash_attn_type;
+            mparams.warmup           = params.warmup;
+            mparams.image_min_tokens = params.image_min_tokens;
+            mparams.image_max_tokens = params.image_max_tokens;
+            mparams.batch_max_tokens = params.mtmd_batch_max_tokens;
+
+            const mtmd_memory_usage mmproj_usage = mtmd_get_memory_usage(params.mmproj.path.c_str(), mparams);
+            if (mmproj_usage.backend_mem_usage.empty()) {
+                throw std::runtime_error("failed to measure memory usage of mmproj");
+            }
+            mmproj_mem   = mmproj_usage.backend_mem_usage;
+            mmproj_bytes = sum_mmproj_memory_bytes(mmproj_mem);
+
+            if (params.fit_params && !params.fit_params_target.empty()) {
+                for (const auto & [dev, size] : mmproj_mem) {
+                    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                        if (ggml_backend_dev_get(i) == dev) {
+                            if (i < params.fit_params_target.size()) {
+                                params.fit_params_target[i] += size;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         common_memory_reports m = common_measure_memory(params);
+        if (!mmproj_mem.empty()) {
+            add_mmproj_memory_rows(m.info_min, mmproj_mem);
+            add_mmproj_memory_rows(m.info_max, mmproj_mem);
+        }
+
+        server_model_memory mem_min(m.n_ctx_min, m.info_min);
+        server_model_memory mem_max(m.n_ctx_max, m.info_max);
+        mem_min.mmproj_bytes = mmproj_bytes;
+        mem_max.mmproj_bytes = mmproj_bytes;
+
         payload = {
             {"result",      "measured"},
             {"n_ctx_train", m.n_ctx_train},
-            {"min",         server_model_memory(m.n_ctx_min, m.info_min).to_json()},
-            {"max",         server_model_memory(m.n_ctx_max, m.info_max).to_json()},
+            {"min",         mem_min.to_json()},
+            {"max",         mem_max.to_json()},
         };
-        SRV_INF("memory measured for model name=%s at n_ctx=%u (min) and n_ctx=%u (max)\n",
-            model_name.c_str(), m.n_ctx_min, m.n_ctx_max);
+        if (mmproj_bytes > 0) {
+            payload["mmproj_bytes"] = mmproj_bytes;
+        }
+        SRV_INF("memory measured for model name=%s at n_ctx=%u (min) and n_ctx=%u (max)%s\n",
+            model_name.c_str(), m.n_ctx_min, m.n_ctx_max,
+            mmproj_bytes > 0 ? string_format(" (+%.2f MiB mmproj)", mmproj_bytes / (1024.0 * 1024.0)).c_str() : "");
     } catch (const std::exception & e) {
         SRV_ERR("failed to measure memory for model name=%s: %s\n", model_name.c_str(), e.what());
         payload = {
@@ -768,7 +876,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
     json info = routes.get_model_info();
     json memory;
     if (const auto * ll_ctx = ctx_server.get_llama_context()) {
-        memory = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx)).to_json();
+        auto rows = common_memory_breakdown_rows(ll_ctx);
+        const auto mmproj_mem = ctx_server.get_mmproj_memory_usage();
+        if (!mmproj_mem.empty()) {
+            add_mmproj_memory_rows(rows, mmproj_mem);
+        }
+        server_model_memory mem(llama_n_ctx(ll_ctx), rows);
+        mem.mmproj_bytes = sum_mmproj_memory_bytes(mmproj_mem);
+        memory = mem.to_json();
     }
 
     {

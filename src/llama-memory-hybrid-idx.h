@@ -103,9 +103,18 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    uint32_t get_n_ubatch() const { return n_ubatch_cfg; }
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+
+    // Pooled-only trim + rolling k_raw staging ring (reclaims ~3.7 GiB @ 1M for qwen4exp)
+    bool use_raw_ring() const { return raw_ring_size > 0 && !raw_layers.empty(); }
+    uint32_t get_raw_ring_size() const { return raw_ring_size; }
+    ggml_tensor * get_k_raw_storage(int32_t il) const;
+    int32_t get_raw_slot(uint32_t gcell) const;
+    int32_t get_raw_slot_or_zero(uint32_t gcell) const;
+    void raw_ring_assign(const llama_ubatch & ubatch, const llama_kv_cache::slot_info & sinfo);
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -148,6 +157,26 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // Rolling k_raw staging ring when pooled-only trim is active
+    void init_raw_ring(
+            const llama_model & model,
+            bool no_alloc,
+            ggml_type type_k,
+            uint32_t n_rs_seq,
+            uint32_t n_ubatch,
+            bool offload,
+            const layer_filter_cb & filter_idx);
+
+    uint32_t n_ubatch_cfg     = 0;
+    uint32_t raw_ring_size    = 0;
+    uint32_t raw_keep_per_seq = 0;
+    uint32_t raw_ring_head    = 0;
+    llama_memory_bufs raw_bufs;
+    std::vector<ggml_tensor *> raw_layers;
+    std::unordered_map<int32_t, int32_t> raw_layer_map;
+    std::vector<int32_t> cell_to_raw_slot;
+    std::vector<int32_t> raw_slot_to_cell;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -162,6 +191,7 @@ public:
         friend class llama_memory_hybrid_idx_context;
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k_pooled, ggml_tensor * k_raw_ring, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -210,6 +240,10 @@ public:
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
 
+    bool use_raw_ring() const { return mem != nullptr && mem->use_raw_ring(); }
+    ggml_tensor * build_input_k_raw_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * cpy_k_raw(ggml_context * ctx, ggml_tensor * k_raw, ggml_tensor * raw_k_idxs, int32_t il) const;
+
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
@@ -218,7 +252,8 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * raw_k_idxs = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

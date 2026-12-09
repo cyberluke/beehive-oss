@@ -39,6 +39,11 @@ bool common_speculative_dflash_adaptive_dm_supported(int32_t selector_top_k);
 bool common_speculative_dflash_backend_sampling_allowed(
         bool requested, int32_t target_device_count, bool is_dflash2);
 bool common_speculative_adaptive_dm_supported(const common_speculative * spec);
+bool common_speculative_adaptive_dm_gate_only(const common_speculative * spec);
+uint32_t common_speculative_mtp_rollback_limit(const common_speculative * spec);
+bool common_speculative_can_rollback(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos_keep_end);
+bool common_speculative_rollback(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_keep_end);
+bool common_speculative_copy_state(common_speculative * spec, llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
 // True when a model-backed draft context is a non-owning view of target KV state.
 bool common_speculative_draft_memory_is_shared(const common_speculative * spec);

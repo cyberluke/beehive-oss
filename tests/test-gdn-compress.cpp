@@ -617,7 +617,8 @@ static void test_latency_benchmarks() {
     const int32_t d_k = 128;
     const int32_t d_v = 128;
     const int32_t H   = 16; // 16 heads (Bonsai-2 2B layer width)
-    const int32_t N_STEPS = 4096;
+    const int32_t N_ROUNDS = 7;
+    const int32_t N_STEPS  = 1024;
     const float out_scale = 1.0f / std::sqrt((float) d_k);
 
     std::vector<float> frame;
@@ -641,22 +642,27 @@ static void test_latency_benchmarks() {
             in.alpha[t], in.beta[t], out_scale, y_out.data());
     }
 
-    auto t0 = std::chrono::steady_clock::now();
-    for (int32_t it = 0; it < N_STEPS; ++it) {
-        const int32_t t = it & 63;
-        for (int32_t h = 0; h < H; ++h) {
-            wukong_gdn_comp_dense_step_ref(
-                d_k, d_v, dense_states.data() + (size_t) h * d_k * d_v,
-                in.q.data() + (size_t) t * d_k,
-                in.k.data() + (size_t) t * d_k,
-                in.v.data() + (size_t) t * d_v,
-                in.alpha[t], in.beta[t], out_scale, y_out.data());
-            sink += y_out[0];
+    std::vector<double> dense_samples(N_ROUNDS);
+    for (int32_t r_idx = 0; r_idx < N_ROUNDS; ++r_idx) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int32_t it = 0; it < N_STEPS; ++it) {
+            const int32_t t = it & 63;
+            for (int32_t h = 0; h < H; ++h) {
+                wukong_gdn_comp_dense_step_ref(
+                    d_k, d_v, dense_states.data() + (size_t) h * d_k * d_v,
+                    in.q.data() + (size_t) t * d_k,
+                    in.k.data() + (size_t) t * d_k,
+                    in.v.data() + (size_t) t * d_v,
+                    in.alpha[t], in.beta[t], out_scale, y_out.data());
+                sink += y_out[0];
+            }
         }
+        auto t1 = std::chrono::steady_clock::now();
+        dense_samples[r_idx] =
+            std::chrono::duration<double, std::nano>(t1 - t0).count() / (double) (N_STEPS * H);
     }
-    auto t1 = std::chrono::steady_clock::now();
-    const double dense_ns_per_head =
-        std::chrono::duration<double, std::nano>(t1 - t0).count() / (double) (N_STEPS * H);
+    std::sort(dense_samples.begin(), dense_samples.end());
+    const double dense_ns_per_head = dense_samples[0];
 
     printf("%-28s %10.1f ns/head | %8.2f us/layer(16H) | %6.2f ms/tok(2B) | %6.2fx speed\n",
            "Dense FP32 (128x128)", dense_ns_per_head,
@@ -703,23 +709,28 @@ static void test_latency_benchmarks() {
                 in.alpha[t], in.beta[t], out_scale, y_out.data(), scratch.data(), nullptr);
         }
 
-        auto c0 = std::chrono::steady_clock::now();
-        for (int32_t it = 0; it < N_STEPS; ++it) {
-            const int32_t t = it & 63;
-            for (int32_t h = 0; h < H; ++h) {
-                wukong_gdn_comp_step_head(
-                    &cfg, &layout, comp_states.data() + (size_t) h * layout.total_bytes,
-                    c_r > 0 ? E_bank.data() + (size_t) h * c_r * d_v : nullptr, d_v,
-                    in.q.data() + (size_t) t * d_k,
-                    in.k.data() + (size_t) t * d_k,
-                    in.v.data() + (size_t) t * d_v,
-                    in.alpha[t], in.beta[t], out_scale, y_out.data(), scratch.data(), nullptr);
-                sink += y_out[0];
+        std::vector<double> samples(N_ROUNDS);
+        for (int32_t r_idx = 0; r_idx < N_ROUNDS; ++r_idx) {
+            auto c0 = std::chrono::steady_clock::now();
+            for (int32_t it = 0; it < N_STEPS; ++it) {
+                const int32_t t = it & 63;
+                for (int32_t h = 0; h < H; ++h) {
+                    wukong_gdn_comp_step_head(
+                        &cfg, &layout, comp_states.data() + (size_t) h * layout.total_bytes,
+                        c_r > 0 ? E_bank.data() + (size_t) h * c_r * d_v : nullptr, d_v,
+                        in.q.data() + (size_t) t * d_k,
+                        in.k.data() + (size_t) t * d_k,
+                        in.v.data() + (size_t) t * d_v,
+                        in.alpha[t], in.beta[t], out_scale, y_out.data(), scratch.data(), nullptr);
+                    sink += y_out[0];
+                }
             }
+            auto c1 = std::chrono::steady_clock::now();
+            samples[r_idx] =
+                std::chrono::duration<double, std::nano>(c1 - c0).count() / (double) (N_STEPS * H);
         }
-        auto c1 = std::chrono::steady_clock::now();
-        const double ns_per_head =
-            std::chrono::duration<double, std::nano>(c1 - c0).count() / (double) (N_STEPS * H);
+        std::sort(samples.begin(), samples.end());
+        const double ns_per_head = samples[0];
         printf("%-28s %10.1f ns/head | %8.2f us/layer(16H) | %6.2f ms/tok(2B) | %6.2fx speed\n",
                label, ns_per_head,
                ns_per_head * 16.0 / 1000.0,
@@ -731,7 +742,10 @@ static void test_latency_benchmarks() {
     bench_comp("Plane (13,8) FP16",          13, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_FP16);
     bench_comp("Plane (13,8) INT8",          13, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_INT8);
     bench_comp("Plane (13,8) MX_16/8",       13, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_MIXED_FP16_INT8);
+    bench_comp("Plane (13,8) MX_8/16",       13, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_MIXED_INT8_FP16);
     bench_comp("Plane (16,8) FP32",          16, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_FP32);
+    bench_comp("Plane (16,8) FP16",          16, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_FP16);
+    bench_comp("Plane (16,8) INT8",          16, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_INT8);
     bench_comp("Plane (32,8) FP32",          32, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_FP32);
     bench_comp("Plane (32,8) INT8",          32, 8, WUKONG_GDN_UPDATE_PLANE,    WUKONG_GDN_COEFF_INT8);
     bench_comp("Spectral (13,8) FP32",       13, 8, WUKONG_GDN_UPDATE_SPECTRAL, WUKONG_GDN_COEFF_FP32);
@@ -924,6 +938,128 @@ static void test_checkpoint_rollback_and_slice() {
     printf("PASS checkpoint serialize/deserialize + 3-step rollback bit-exact parity!\n");
 }
 
+// ============================================================================
+// Test 5: Unaligned / Non-Multiple-of-32/16/8 SIMD Tail Parity
+// ============================================================================
+static void test_unaligned_simd_tails() {
+    printf("\n=== [5] Non-Multiple-of-32/16/8 SIMD Tail Parity (d_k=75, d_v=77, c=13, r=5) ===\n");
+
+    const int32_t d_k = 75;
+    const int32_t d_v = 77;
+    const int32_t c   = 13;
+    const int32_t r   = 5;
+    const int32_t n_steps = 128;
+    const float out_scale = 1.0f / std::sqrt((float) d_k);
+
+    std::vector<float> frame;
+    make_orthonormal_frame(d_v, 9091u, frame);
+    std::vector<float> E((size_t) c * d_v);
+    for (int32_t j = 0; j < c; ++j) {
+        memcpy(E.data() + (size_t) j * d_v, frame.data() + (size_t) j * d_v, (size_t) d_v * sizeof(float));
+    }
+
+    const step_inputs in = generate_structured_trajectory(n_steps, d_k, d_v, frame, 13, 5, 0.01f, 9092u);
+    std::vector<float> y_dense((size_t) n_steps * d_v);
+    std::vector<float> S_ref((size_t) d_k * d_v, 0.0f);
+    for (int32_t t = 0; t < n_steps; ++t) {
+        wukong_gdn_comp_dense_step_ref(
+            d_k, d_v, S_ref.data(),
+            in.q.data() + (size_t) t * d_k,
+            in.k.data() + (size_t) t * d_k,
+            in.v.data() + (size_t) t * d_v,
+            in.alpha[t], in.beta[t], out_scale,
+            y_dense.data() + (size_t) t * d_v);
+    }
+
+    struct tail_case {
+        wukong_gdn_update_mode mode;
+        wukong_gdn_coeff_fmt   fmt;
+        uint32_t               flags;
+        double                 min_cos;
+    };
+    const tail_case cases[] = {
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_FP32,            WUKONG_GDN_FLAG_NONE,   0.990 },
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_FP16,            WUKONG_GDN_FLAG_NONE,   0.990 },
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_INT8,            WUKONG_GDN_FLAG_NONE,   0.985 },
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_MIXED_FP16_INT8, WUKONG_GDN_FLAG_NONE,   0.985 },
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_MIXED_INT8_FP16, WUKONG_GDN_FLAG_NONE,   0.985 },
+        { WUKONG_GDN_UPDATE_PLANE,      WUKONG_GDN_COEFF_INT8,            WUKONG_GDN_FLAG_U_FP16, 0.980 },
+        { WUKONG_GDN_UPDATE_SPECTRAL,   WUKONG_GDN_COEFF_FP32,            WUKONG_GDN_FLAG_NONE,   0.990 },
+        { WUKONG_GDN_UPDATE_SPECTRAL,   WUKONG_GDN_COEFF_INT8,            WUKONG_GDN_FLAG_NONE,   0.985 },
+        { WUKONG_GDN_UPDATE_FIXED_ONLY, WUKONG_GDN_COEFF_FP32,            WUKONG_GDN_FLAG_NONE,   0.700 },
+    };
+
+    for (const auto & tc : cases) {
+        wukong_gdn_comp_config cfg{};
+        cfg.d_k         = d_k;
+        cfg.d_v         = d_v;
+        cfg.rank_shared = c;
+        cfg.rank_res    = (tc.mode == WUKONG_GDN_UPDATE_FIXED_ONLY) ? 0 : r;
+        cfg.update_mode = tc.mode;
+        cfg.coeff_fmt   = tc.fmt;
+        cfg.flags       = tc.flags;
+
+        wukong_gdn_comp_head_layout layout{};
+        assert(wukong_gdn_comp_compute_head_layout(&cfg, &layout));
+
+        std::vector<uint8_t> head_buf(layout.total_bytes);
+        assert(wukong_gdn_comp_init_head(&cfg, &layout, head_buf.data(), E.data(), d_v));
+
+        std::vector<float> scratch(wukong_gdn_comp_scratch_floats(&cfg));
+        std::vector<float> y_hat((size_t) d_v);
+        double sum_cos = 0.0;
+        for (int32_t t = 0; t < n_steps; ++t) {
+            wukong_gdn_comp_step_head(
+                &cfg, &layout, head_buf.data(), E.data(), d_v,
+                in.q.data() + (size_t) t * d_k,
+                in.k.data() + (size_t) t * d_k,
+                in.v.data() + (size_t) t * d_v,
+                in.alpha[t], in.beta[t], out_scale,
+                y_hat.data(), scratch.data(), nullptr);
+            sum_cos += vec_cosine(y_hat.data(), y_dense.data() + (size_t) t * d_v, d_v);
+        }
+        const double mean_cos = sum_cos / (double) n_steps;
+        double uu_err = 0.0, eu_err = 0.0;
+        check_orthogonality_E_U(&cfg, &layout, head_buf.data(), E.data(), d_v, &uu_err, &eu_err);
+        if (cfg.rank_res > 0 && !(tc.flags & WUKONG_GDN_FLAG_U_FP16)) {
+            assert(uu_err < 5e-5 && eu_err < 1e-5);
+        }
+        assert(mean_cos >= tc.min_cos);
+        printf("  tail %-8s %-12s: mean_cos=%.6f max|UU-I|=%.2e max|EU|=%.2e\n",
+               mode_name(tc.mode), fmt_name(tc.fmt, tc.flags), mean_cos, uu_err, eu_err);
+    }
+
+    // Also test pack/unpack INT8 & FP16 roundtrip accuracy across all 75 elements (32+32+11)
+    {
+        wukong_gdn_comp_config cfg{};
+        cfg.d_k = d_k; cfg.d_v = d_v; cfg.rank_shared = c; cfg.rank_res = r;
+        cfg.update_mode = WUKONG_GDN_UPDATE_PLANE;
+        cfg.coeff_fmt   = WUKONG_GDN_COEFF_MIXED_FP16_INT8;
+        cfg.flags       = WUKONG_GDN_FLAG_U_FP16;
+        wukong_gdn_comp_head_layout layout{};
+        assert(wukong_gdn_comp_compute_head_layout(&cfg, &layout));
+
+        std::mt19937 rng(424242u);
+        std::uniform_real_distribution<float> dist(-3.5f, 3.5f);
+        std::vector<float> C_src((size_t) c * d_k), B_src((size_t) r * d_k), U_src((size_t) r * d_v);
+        for (float & x : C_src) x = dist(rng);
+        for (float & x : B_src) x = dist(rng);
+        for (float & x : U_src) x = dist(rng);
+
+        std::vector<uint8_t> head_buf(layout.total_bytes);
+        assert(wukong_gdn_comp_pack_head(&cfg, &layout, head_buf.data(), C_src.data(), d_k, B_src.data(), d_k, U_src.data(), d_v));
+
+        std::vector<float> C_out((size_t) c * d_k), B_out((size_t) r * d_k), U_out((size_t) r * d_v);
+        assert(wukong_gdn_comp_unpack_head(&cfg, &layout, head_buf.data(), C_out.data(), d_k, B_out.data(), d_k, U_out.data(), d_v));
+
+        assert(vec_rel_l2(C_out.data(), C_src.data(), c * d_k) < 1e-3);
+        assert(vec_rel_l2(B_out.data(), B_src.data(), r * d_k) < 0.02);
+        assert(vec_rel_l2(U_out.data(), U_src.data(), r * d_v) < 1e-3);
+    }
+
+    printf("PASS unaligned SIMD tail parity!\n");
+}
+
 } // namespace
 
 int main(void) {
@@ -933,6 +1069,7 @@ int main(void) {
     test_trajectories_and_memory();
     test_latency_benchmarks();
     test_checkpoint_rollback_and_slice();
+    test_unaligned_simd_tails();
     printf("\nALL test-gdn-compress CHECKS PASSED\n");
     return 0;
 }

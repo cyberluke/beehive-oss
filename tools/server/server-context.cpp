@@ -570,6 +570,7 @@ struct server_slot {
     // attributable across compatible requests.
     server_adaptive_dm_state adaptive_dm;
     int64_t adaptive_cycle_start_us = 0;
+    int64_t adaptive_verify_start_us = 0;
     float adaptive_draft_ms = 0.0f;
     int32_t adaptive_requested_n_max = 0;
     int32_t adaptive_drafted_n = 0;
@@ -596,6 +597,7 @@ struct server_slot {
 
         spec_is_replay = false;
         adaptive_cycle_start_us = 0;
+        adaptive_verify_start_us = 0;
 
         n_prompt_tokens_cache = 0;
         n_prompt_tokens_lcp = 0;
@@ -759,10 +761,14 @@ struct server_slot {
     }
 
     bool uses_dflash() const {
-        return task && std::find(
-                task->params.speculative.types.begin(),
-                task->params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task->params.speculative.types.end();
+        if (!task) return false;
+        for (const auto t : task->params.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool uses_ngram_spec() const {
@@ -779,8 +785,33 @@ struct server_slot {
         return false;
     }
 
+    bool uses_suffix_spec() const {
+        if (!task) return false;
+        for (const auto t : task->params.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_SUFFIX) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool uses_mtp_spec() const {
+        if (!task) return false;
+        for (const auto t : task->params.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool uses_adaptive_spec() const {
+        return (uses_dflash() || uses_ngram_spec() || uses_suffix_spec() || uses_mtp_spec()) &&
+            common_speculative_adaptive_dm_supported(spec);
+    }
+
     bool uses_adaptive_dflash() const {
-        return (uses_dflash() || uses_ngram_spec()) && common_speculative_adaptive_dm_supported(spec);
+        return uses_adaptive_spec();
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1119,6 +1150,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        common_speculative_copy_state(spec, id, other.id);
         other.init_sampler();
     }
 };
@@ -1412,6 +1444,8 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
+    std::map<ggml_backend_dev_t, size_t> mmproj_mem_usage;
+
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
@@ -1432,6 +1466,7 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+        mmproj_mem_usage.clear();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1500,6 +1535,23 @@ private:
             SRV_ERR("%s", "failed to resolve the omitted DFlash draft maximum\n");
             return false;
         }
+        if (!params_base.speculative.draft_n_max_explicit &&
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params_base.speculative.types.end() &&
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == params_base.speculative.types.end()) {
+            common_params_speculative dflash2_probe = params_base.speculative;
+            dflash2_probe.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            if (!common_speculative_resolve_dflash_draft_n_max(
+                        dflash2_probe,
+                        params_base.speculative.draft.mparams.path)) {
+                SRV_ERR("%s", "failed to resolve the omitted DFlash2 draft maximum\n");
+                return false;
+            }
+            params_base.speculative.draft.n_max = dflash2_probe.draft.n_max;
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1552,10 +1604,12 @@ private:
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
         mtmd_memory_usage mmproj_usage = {{}, -1, false};
         int64_t mmproj_usage_t_us = 0;
+        mmproj_mem_usage.clear();
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+            mmproj_mem_usage = mmproj_usage.backend_mem_usage;
         }
 
         // optionally fit mmproj memory usage
@@ -1629,6 +1683,8 @@ private:
 
             {
                 common_params params_dft = common_base_params_to_speculative(params_base);
+                // Preserve base moe_cache_size so common_speculative_init_from_params scales once.
+                params_dft.moe_cache_size = params_base.moe_cache_size;
 
                 // progress callback
                 params_dft.load_progress_callback           = load_progress_callback;
@@ -2136,7 +2192,7 @@ private:
         }
         SRV_TRC("%s", "updating prompt cache\n");
         const auto lora = get_task_lora(task);
-        const uint32_t rollback_limit = uses_mtp() ? 0 : UINT32_MAX;
+        const uint32_t rollback_limit = uses_mtp() ? common_speculative_mtp_rollback_limit(spec.get()) : UINT32_MAX;
         const int32_t reuse_alignment = prompt_reuse_alignment();
         const int64_t t_start = ggml_time_us();
         int64_t t_phase = t_start;
@@ -2369,10 +2425,13 @@ private:
 
         slot.loop_guard.configure(task.params.reasoning_loop_guard);
 
-        const bool task_uses_dflash = std::find(
+        const bool task_uses_dflash = std::any_of(
                 task.params.speculative.types.begin(),
                 task.params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task.params.speculative.types.end();
+                [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
         const bool task_uses_ngram = std::any_of(
                 task.params.speculative.types.begin(),
                 task.params.speculative.types.end(),
@@ -2383,9 +2442,22 @@ private:
                            t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
                            t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
                 });
-        if (slot.can_speculate() && (task_uses_dflash || task_uses_ngram)) {
+        const bool task_uses_suffix = std::find(
+                task.params.speculative.types.begin(),
+                task.params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_SUFFIX) != task.params.speculative.types.end();
+        const bool task_uses_mtp = std::find(
+                task.params.speculative.types.begin(),
+                task.params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task.params.speculative.types.end();
+        if (slot.can_speculate() && (task_uses_dflash || task_uses_ngram || task_uses_suffix || task_uses_mtp)) {
             if (common_speculative_adaptive_dm_supported(slot.spec)) {
                 slot.adaptive_dm.configure(task.params.speculative);
+                slot.adaptive_dm.dm_gate_only = common_speculative_adaptive_dm_gate_only(slot.spec);
+                slot.adaptive_dm.dm_rs_rollback_limit = (int32_t) std::min<uint32_t>(
+                        common_context_seq_rm_max_rollback(ctx_tgt), (uint32_t) INT32_MAX);
+                slot.adaptive_dm.dm_rollback_always_checkpoints =
+                        (common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
                 const int base_n_max = std::min(
                         common_speculative_n_max(&task.params.speculative), common_speculative_n_max(slot.spec));
                 slot.adaptive_dm.reset_profit_if_config_changed(
@@ -3550,7 +3622,7 @@ private:
 
                     const int64_t t_slot_start = ggml_time_us();
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task),
-                            prompt_cache.get(), uses_mtp() ? 0 : UINT32_MAX);
+                            prompt_cache.get(), uses_mtp() ? common_speculative_mtp_rollback_limit(spec.get()) : UINT32_MAX);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -4443,7 +4515,7 @@ private:
 
                 int n_draft_max = slot.get_n_draft_max();
                 int adaptive_dflash_depth = -1;
-                if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive && !slot.spec_is_replay) {
+                if (slot.uses_adaptive_spec() && slot.adaptive_dm.dm_adaptive && !slot.spec_is_replay) {
                     const int base_n_max = slot.get_adaptive_base_n_max();
                     const int old_probe = slot.adaptive_dm.profit_scheduled_probe_depth;
                     n_draft_max = slot.adaptive_dm.schedule_profit_depth(base_n_max, n_draft_max);
@@ -4455,6 +4527,7 @@ private:
                     adaptive_dflash_depth = planned;
                     // Avoid charging shortened context and request tails to the scheduled depth.
                     slot.adaptive_cycle_start_us = n_draft_max == planned ? ggml_time_us() : 0;
+                    slot.adaptive_verify_start_us = slot.adaptive_cycle_start_us;
                     slot.adaptive_draft_ms = 0.0f;
                     slot.adaptive_requested_n_max = n_draft_max;
                     slot.adaptive_drafted_n = 0;
@@ -4525,13 +4598,15 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
-            const float shared_draft_ms = (ggml_time_us() - t_draft_start) / 1000.0f;
+            const int64_t t_draft_end = ggml_time_us();
+            const float shared_draft_ms = (t_draft_end - t_draft_start) / 1000.0f;
             size_t drafted_tokens_total = 0;
             for (const auto * slot : drafting) {
                 drafted_tokens_total += slot->spec_draft.size();
             }
             for (auto * slot : drafting) {
                 if (slot->adaptive_cycle_start_us > 0) {
+                    slot->adaptive_verify_start_us = t_draft_end;
                     slot->adaptive_drafted_n = (int) slot->spec_draft.size();
                     // Upstream drafts the cohort in one batched call. Attribute that
                     // shared wall time by actual drafted-token work so a shallow
@@ -4966,10 +5041,13 @@ private:
                                         main_p1 < 0 && (!slot.draft_owns_state || draft_p1 < 0) &&
                                         common_p0 > 0 && common_p0 <= pos_plan;
                                 const bool extends_complete_prompt = n_past_plan == slot.prompt.n_tokens();
+                                const bool mtp_can_live_rollback = !uses_mtp() ||
+                                        (use_live_plan && common_speculative_can_rollback(spec.get(), slot.id, common_p0));
                                 // MTP's pending target hidden row belongs to the previous
-                                // position, not to the live KV suffix. A native suffix rollback
-                                // cannot rewind it; restore target, draft and MTP state together.
-                                const bool state_required = uses_mtp() || (!extends_complete_prompt && !use_live_plan);
+                                // position, not to the live KV suffix. Use bounded MTP history
+                                // when available; otherwise restore target, draft and MTP state together.
+                                const bool state_required = (!extends_complete_prompt && !use_live_plan) ||
+                                        (uses_mtp() && !extends_complete_prompt && !mtp_can_live_rollback);
                                 if (server_prompt_reuse_requires_checkpoint_search(
                                             state_required, pos_min, pos_min_thold)) {
                                     // Prefer the memory implementation's native suffix plan before
@@ -4978,10 +5056,13 @@ private:
                                     // return an earlier complete boundary.  Both are safer and
                                     // cheaper than checkpoint restoration when every target/draft
                                     // child has already validated the same positive boundary.
-                                    if (use_live_plan && !uses_mtp()) {
+                                    if (use_live_plan && mtp_can_live_rollback) {
                                         const bool exact_live_plan = common_p0 == pos_plan;
                                         pos_next = common_p0;
                                         n_past = slot.prompt.tokens.size_up_to_pos(pos_next);
+                                        if (uses_mtp() && !common_speculative_rollback(spec.get(), slot.id, pos_next)) {
+                                            SLT_WRN(slot, "MTP live rollback failed at pos_next=%d\n", pos_next);
+                                        }
                                         slot.prompt_cache_source = "live_plan";
                                         slot.prompt_cache_reason = exact_live_plan ?
                                                 "exact_boundary_planned" : "historical_boundary_planned";
@@ -5836,7 +5917,11 @@ private:
 
             // An empty or discarded draft still costs time, but none of its proposals were verified.
             slot.adaptive_drafted_n = 0;
-            observe_adaptive_profit_cycle(slot, 0, 1, 0.0f, t_now);
+            const float baseline_verify_ms = slot.adaptive_verify_start_us > 0
+                ? std::max(0.0f, (float) (t_now - slot.adaptive_verify_start_us) / 1000.0f)
+                : 0.0f;
+            slot.adaptive_verify_start_us = 0;
+            observe_adaptive_profit_cycle(slot, 0, 1, baseline_verify_ms, t_now);
 
             slot.stats.n_gen += 1;
 
@@ -5993,6 +6078,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        const int64_t t_ckpt_start = ggml_time_us();
                         if (!restore_checkpoint_transaction(
                                     slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
                                     true, use_ckpt_dft, true)) {
@@ -6002,6 +6088,7 @@ private:
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        slot.adaptive_dm.observe_rollback_cost(true, (float) (ggml_time_us() - t_ckpt_start) / 1000.0f);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
@@ -6037,7 +6124,10 @@ private:
                 SLT_DBG(slot, "DFlash injected %zu of %zu verified target rows\n", ids.size(), n_draft + 1);
             }
             const int64_t t_now = ggml_time_us();
-            const float verify_ms = (float) (t_now - t_verify_start) / 1000.0f;
+            const float verify_ms = slot.adaptive_verify_start_us > 0
+                ? std::max(0.0f, (float) (t_now - slot.adaptive_verify_start_us) / 1000.0f)
+                : (float) (t_now - t_verify_start) / 1000.0f;
+            slot.adaptive_verify_start_us = 0;
 
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
@@ -6250,6 +6340,10 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+std::map<ggml_backend_dev_t, size_t> server_context::get_mmproj_memory_usage() const {
+    return impl ? impl->mmproj_mem_usage : std::map<ggml_backend_dev_t, size_t>{};
 }
 
 server_response_reader server_context::get_response_reader() {

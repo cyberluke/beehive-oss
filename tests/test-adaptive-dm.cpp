@@ -1232,5 +1232,110 @@ int main() {
         assert(scheduled.profit_off_probe_ceiling(15) == 15);
     }
 
+    // Wide-64 calibrated verify_ms(n) = verify_base_ms + verify_slope_ms * min(n, 64)
+    // and checkpoint/rollback penalty test.
+    {
+        server_adaptive_dm_state wide;
+        wide.dm_profit_min_samples = 2;
+        wide.dm_profit_lower_margin = 0.01f;
+        wide.dm_rs_rollback_limit = 16;
+        wide.adaptive_n_max = 64;
+        wide.profit_last_recommended_n = 64;
+        wide.profit_begin_active_episode(64);
+        for (int i = 0; i < 10; ++i) {
+            wide.observe_profit_timing(0, 0, 0, 0.0f, 10.0f, 0.0f, 10.0f);
+            wide.observe_profit_timing(8, 8, 7, 0.5f, 12.0f, 0.1f, 12.6f);
+            wide.observe_profit_timing(16, 16, 12, 1.0f, 14.0f, 0.2f, 15.2f);
+            wide.observe_profit_timing(32, 32, 20, 2.0f, 18.0f, 0.3f, 20.3f);
+            wide.observe_profit_timing(64, 64, 24, 4.0f, 26.0f, 0.5f, 30.5f);
+            wide.observe_profit_acceptance(64, 28);
+        }
+        assert(wide.profit_verify_calib_samples >= 16);
+        assert(std::fabs(wide.profit_verify_base_ms - 10.0f) < 0.75f);
+        assert(std::fabs(wide.profit_verify_slope_ms - 0.25f) < 0.04f);
+        const float v48 = wide.estimate_verify_ms(48);
+        const float v64 = wide.estimate_verify_ms(64);
+        const float v96 = wide.estimate_verify_ms(96);
+        assert(std::fabs(v48 - 22.0f) < 1.5f);
+        assert(std::fabs(v96 - v64) < 1e-4f); // clamped at min(n, 64)
+
+        wide.observe_rollback_cost(true, 12.0f);
+        wide.observe_rollback_cost(false, 1.5f);
+        const auto & ref32 = wide.profit_depth[32];
+        const float pen_inside  = wide.estimate_rollback_penalty_ms(8, ref32);
+        const float pen_beyond  = wide.estimate_rollback_penalty_ms(32, ref32);
+        assert(pen_beyond > pen_inside + 3.0f);
+
+        // High acceptance up to 28, poor tail beyond 28: slope+ckpt penalty avoids 64.
+        const int best_wide = wide.decide_profit_n_max(64);
+        assert(best_wide > 0 && best_wide < 64);
+    }
+
+    // Gate-only adaptive_dm (DFlash2): constant draft cost, verify_ms(n) still scales
+    // so post-selector truncation and on/off gating both work.
+    {
+        server_adaptive_dm_state gate;
+        gate.dm_gate_only = true;
+        gate.dm_profit_min_samples = 2;
+        gate.dm_profit_lower_margin = 0.01f;
+        gate.adaptive_n_max = 15;
+        gate.profit_last_recommended_n = 15;
+        gate.profit_begin_active_episode(15);
+        for (int i = 0; i < 10; ++i) {
+            gate.observe_profit_timing(0, 0, 0, 0.0f, 10.0f, 0.0f, 10.0f);
+            gate.observe_profit_timing(4, 4, 3, 6.0f, 11.3f, 0.0f, 17.3f);
+            gate.observe_profit_timing(8, 8, 3, 6.0f, 12.6f, 0.0f, 18.6f);
+            gate.observe_profit_timing(15, 15, 3, 6.0f, 15.0f, 0.0f, 21.0f);
+            gate.observe_profit_acceptance(15, 3);
+        }
+        // Estimated verify_ms(3) < verify_ms(15) while draft_ms stays constant (6 ms).
+        const float v3 = gate.estimate_verify_ms(3, &gate.profit_depth[15], 15);
+        const float v15 = gate.estimate_verify_ms(15, &gate.profit_depth[15], 15);
+        assert(v3 < v15 - 1.0f);
+        const int gate_rec = gate.decide_profit_n_max(15);
+        assert(gate_rec > 0 && gate_rec < 15);
+        // If baseline is faster (5 ms -> 200 tok/s) and DFlash2 only accepts 0 tokens:
+        server_adaptive_dm_state gate_off;
+        gate_off.dm_gate_only = true;
+        gate_off.dm_profit_min_samples = 2;
+        gate_off.dm_off_dwell = 1;
+        gate_off.adaptive_n_max = 15;
+        gate_off.profit_last_recommended_n = 15;
+        gate_off.profit_begin_active_episode(15);
+        for (int i = 0; i < 10; ++i) {
+            gate_off.observe_profit_timing(0, 0, 0, 0.0f, 5.0f, 0.0f, 5.0f);
+            gate_off.observe_profit_timing(4, 4, 0, 6.0f, 7.0f, 0.0f, 13.0f);
+            gate_off.observe_profit_timing(8, 8, 0, 6.0f, 8.0f, 0.0f, 14.0f);
+            gate_off.observe_profit_timing(10, 10, 0, 6.0f, 9.0f, 0.0f, 15.0f);
+            gate_off.observe_profit_timing(12, 12, 0, 6.0f, 9.5f, 0.0f, 15.5f);
+            gate_off.observe_profit_timing(15, 15, 0, 6.0f, 10.0f, 0.0f, 16.0f);
+            gate_off.observe_profit_acceptance(15, 0);
+        }
+        assert(gate_off.decide_profit_n_max(15) == 0);
+    }
+
+    // DRAFT_SUFFIX adaptive_dm + embedded DRAFT_MTP MoE cache budget check.
+    {
+        common_params base;
+        base.moe_cache_size = 4096ULL << 20;
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SUFFIX };
+        common_params_speculative sparams = base.speculative;
+        common_speculative_ptr suffix_spec(common_speculative_init(sparams, 1));
+        assert(suffix_spec != nullptr);
+        assert(common_speculative_adaptive_dm_supported(suffix_spec.get()));
+        assert(!common_speculative_adaptive_dm_gate_only(suffix_spec.get()));
+
+        // Embedded MTP without external draft model gets proportional MoE cache budget.
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        base.speculative.draft.mparams.path.clear();
+        const common_params dft_mtp = common_base_params_to_speculative(base);
+        assert(dft_mtp.moe_cache_size == (512ULL << 20));
+
+        // External draft model stays at 0 MoE cache.
+        base.speculative.draft.mparams.path = "dummy-draft.gguf";
+        const common_params dft_ext = common_base_params_to_speculative(base);
+        assert(dft_ext.moe_cache_size == 0);
+    }
+
     return 0;
 }

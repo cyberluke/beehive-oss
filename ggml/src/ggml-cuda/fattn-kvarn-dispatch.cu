@@ -368,14 +368,17 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
         int k_head_slices,
         int v_head_slices,
         int k_original_domain,
-        int v_original_domain) {
+        int v_original_domain,
+        const int32_t * kv_rows,
+        int n_q_stream) {
     const int out_stream = blockIdx.x;
-    if (out_stream >= n_stream) {
+    if (out_stream >= n_q_stream) {
         return;
     }
 
-    const int k_stream = k_stream_start + out_stream;
-    const int v_stream = v_stream_start + out_stream;
+    const int kv_stream_offset = kv_rows != nullptr ? 0 : out_stream;
+    const int k_stream = k_stream_start + kv_stream_offset;
+    const int v_stream = v_stream_start + kv_stream_offset;
     __shared__ int k_partial[GGML_CUDA_FATTN_KVARN_DESCS_THREADS];
     __shared__ int v_partial[GGML_CUDA_FATTN_KVARN_DESCS_THREADS];
     k_partial[threadIdx.x] = ggml_cuda_fattn_kvarn_live_index_for_thread(
@@ -398,6 +401,7 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
         return;
     }
 
+    const int32_t * slice_kv_rows = kv_rows != nullptr ? kv_rows + int64_t(out_stream) * n_kv : nullptr;
     for (int h = 0; h < n_kv_heads; ++h) {
         ggml_cuda_fattn_kvarn_desc & k_desc = k_descs[(size_t) out_stream * n_kv_heads + h];
         // SWA loaders address a stream-local ring and read-index window.
@@ -406,6 +410,7 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
             int64_t(k_stream) * k_groups_per_stream * k_n_record_heads * k_record_bytes : k_records;
         k_desc.stage = k_stage;
         k_desc.indices = k_swa ? k_indices + int64_t(k_stream) * n_kv : k_indices;
+        k_desc.kv_rows = slice_kv_rows;
         k_desc.n_record_heads = k_n_record_heads;
         k_desc.live_group = k_partial[0] / GGML_CUDA_FATTN_KVARN_DIM;
         k_desc.live_pos = k_partial[0] % GGML_CUDA_FATTN_KVARN_DIM;
@@ -429,6 +434,7 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
             int64_t(v_stream) * v_groups_per_stream * v_n_record_heads * v_record_bytes : v_records;
         v_desc.stage = v_stage;
         v_desc.indices = v_swa ? v_indices + int64_t(v_stream) * n_kv : v_indices;
+        v_desc.kv_rows = slice_kv_rows;
         v_desc.n_record_heads = v_n_record_heads;
         v_desc.live_group = v_partial[0] / GGML_CUDA_FATTN_KVARN_DIM;
         v_desc.live_pos = v_partial[0] % GGML_CUDA_FATTN_KVARN_DIM;
@@ -455,8 +461,11 @@ void ggml_cuda_fattn_kvarn_init_descs(
         ggml_cuda_fattn_kvarn_desc * v_desc,
         int k_original_domain,
         int v_original_domain,
-        cudaStream_t stream) {
-    ggml_cuda_fattn_kvarn_init_descs_kernel<<<plan.n_stream, GGML_CUDA_FATTN_KVARN_DESCS_THREADS, 0, stream>>>(
+        cudaStream_t stream,
+        int n_q_stream) {
+    const int n_out_streams = n_q_stream > 0 ? n_q_stream : plan.n_stream;
+    const int32_t * kv_rows_ptr = plan.kv_rows ? (const int32_t *) plan.kv_rows->data : nullptr;
+    ggml_cuda_fattn_kvarn_init_descs_kernel<<<n_out_streams, GGML_CUDA_FATTN_KVARN_DESCS_THREADS, 0, stream>>>(
         (const uint8_t *) plan.k.records->data,
         (const half *) plan.k.stage->data,
         (const int64_t *) plan.k.indices->data,
@@ -495,7 +504,9 @@ void ggml_cuda_fattn_kvarn_init_descs(
         plan.k.head_slices,
         plan.v.head_slices,
         k_original_domain,
-        v_original_domain);
+        v_original_domain,
+        kv_rows_ptr,
+        n_out_streams);
     CUDA_CHECK(cudaGetLastError());
 
 }
@@ -588,8 +599,10 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_supported(
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     const int head_dim = (int) Q->ne[0];
+    const bool stream_ok = Q->ne[3] == plan.n_stream ||
+        (plan.kv_rows != nullptr && plan.n_stream == 1 && Q->ne[3] == plan.kv_rows->ne[1]);
     if (head_dim != 256 || K->ne[0] != head_dim || V->ne[0] != head_dim ||
-            Q->ne[1] != 1 || Q->ne[3] != plan.n_stream || plan.n_stream <= 0) {
+            Q->ne[1] != 1 || !stream_ok || plan.n_stream <= 0) {
         return false;
     }
     if (!ggml_cuda_fattn_kvarn_rotated_decode_domain(dst)) {
@@ -616,13 +629,14 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_d(
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * mask = dst->src[3];
     const int n_q_heads = (int) Q->ne[2];
+    const int n_q_streams = (int) Q->ne[3];
     const int gqa_ratio = n_q_heads / plan.n_kv_heads;
     constexpr int gqa_per_block = ggml_cuda_fattn_kvarn_vec_max_gqa<D>();
     const int n_gqa_blocks = (gqa_ratio + gqa_per_block - 1) / gqa_per_block;
     int split_tokens = 0;
 #define GGML_CUDA_FATTN_KVARN_VEC_SELECT(K_BITS, V_BITS) \
     split_tokens = ggml_cuda_fattn_kvarn_vec_select<D, K_BITS, V_BITS>( \
-        ctx.device, plan.n_kv, plan.n_kv_heads * n_gqa_blocks, plan.n_stream)
+        ctx.device, plan.n_kv, plan.n_kv_heads * n_gqa_blocks, n_q_streams)
     GGML_CUDA_FATTN_KVARN_FAST_DECODE_DISPATCH_K(GGML_CUDA_FATTN_KVARN_VEC_SELECT);
 #undef GGML_CUDA_FATTN_KVARN_VEC_SELECT
     if (split_tokens == 0) {
@@ -642,13 +656,13 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_d(
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
-    const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const size_t n_desc = (size_t) n_q_streams * plan.n_kv_heads;
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
-    ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream);
+    ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream, n_q_streams);
 
-    const size_t partial_count = (size_t) plan.n_stream * n_q_heads * n_splits * D;
-    const size_t meta_count = (size_t) plan.n_stream * n_q_heads * n_splits;
+    const size_t partial_count = (size_t) n_q_streams * n_q_heads * n_splits * D;
+    const size_t meta_count = (size_t) n_q_streams * n_q_heads * n_splits;
     ggml_cuda_pool_alloc<float> partial(pool, partial_count);
     ggml_cuda_pool_alloc<float2> partial_meta(pool, meta_count);
     CUDA_CHECK(cudaMemsetAsync(partial_meta.get(), 0,
@@ -693,7 +707,7 @@ static bool ggml_cuda_flash_attn_ext_kvarn_vec_d(
     args.n_q = 1;
     args.n_q_heads = n_q_heads;
     args.n_kv_heads = plan.n_kv_heads;
-    args.n_stream = plan.n_stream;
+    args.n_stream = n_q_streams;
     args.gqa_ratio = gqa_ratio;
     args.gqa_per_block = gqa_per_block;
     args.n_gqa_blocks = n_gqa_blocks;
@@ -743,7 +757,9 @@ static bool ggml_cuda_flash_attn_ext_kvarn_decode_supported(
     if ((Q->ne[0] != 64 && Q->ne[0] != 128 && Q->ne[0] != 256 && Q->ne[0] != 512) || V->ne[0] != Q->ne[0] || K->ne[0] != Q->ne[0]) {
         return false;
     }
-    if (Q->ne[1] <= 0 || Q->ne[3] != plan.n_stream || plan.n_stream <= 0) {
+    const bool stream_ok = Q->ne[3] == plan.n_stream ||
+        (plan.kv_rows != nullptr && plan.n_stream == 1 && Q->ne[3] == plan.kv_rows->ne[1]);
+    if (Q->ne[1] <= 0 || !stream_ok || plan.n_stream <= 0) {
         return false;
     }
     if (!ggml_cuda_fattn_kvarn_rotated_decode_domain(dst)) {
@@ -775,12 +791,13 @@ static bool ggml_cuda_flash_attn_ext_kvarn_decode_d(
     const ggml_tensor * mask = dst->src[3];
     const int n_q = (int) Q->ne[1];
     const int n_q_heads = (int) Q->ne[2];
+    const int n_q_streams = (int) Q->ne[3];
     const int gqa_ratio = n_q_heads / plan.n_kv_heads;
     ggml_cuda_fattn_kvarn_decode_geometry geometry = {};
 
 #define GGML_CUDA_FATTN_KVARN_SELECT(K_BITS, V_BITS) \
     geometry = ggml_cuda_fattn_kvarn_decode_select<D, K_BITS, V_BITS>( \
-        ctx.device, plan.n_kv, n_q, n_q_heads, plan.n_kv_heads, plan.n_stream)
+        ctx.device, plan.n_kv, n_q, n_q_heads, plan.n_kv_heads, n_q_streams)
 
     GGML_CUDA_FATTN_KVARN_FAST_DECODE_DISPATCH_K(GGML_CUDA_FATTN_KVARN_SELECT);
 #undef GGML_CUDA_FATTN_KVARN_SELECT
@@ -814,13 +831,13 @@ static bool ggml_cuda_flash_attn_ext_kvarn_decode_d(
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
-    const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const size_t n_desc = (size_t) n_q_streams * plan.n_kv_heads;
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
-    ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream);
+    ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(), 0, 0, stream, n_q_streams);
 
-    const size_t partial_count = (size_t) plan.n_stream * n_q_heads * n_q * n_splits * D;
-    const size_t meta_count = (size_t) plan.n_stream * n_q_heads * n_q * n_splits;
+    const size_t partial_count = (size_t) n_q_streams * n_q_heads * n_q * n_splits * D;
+    const size_t meta_count = (size_t) n_q_streams * n_q_heads * n_q * n_splits;
     ggml_cuda_pool_alloc<float> partial(pool, partial_count);
     ggml_cuda_pool_alloc<float2> partial_meta(pool, meta_count);
     CUDA_CHECK(cudaMemsetAsync(partial_meta.get(), 0,
@@ -867,7 +884,7 @@ static bool ggml_cuda_flash_attn_ext_kvarn_decode_d(
     args.n_q = n_q;
     args.n_q_heads = n_q_heads;
     args.n_kv_heads = plan.n_kv_heads;
-    args.n_stream = plan.n_stream;
+    args.n_stream = n_q_streams;
     args.gqa_ratio = gqa_ratio;
     args.gqa_per_block = gqa_per_block;
     args.n_gqa_blocks = n_gqa_blocks;
@@ -980,7 +997,9 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_switch_ncols2(
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    ggml_cuda_fattn_kvarn_plan plan;
+    GGML_ASSERT(ggml_cuda_fattn_kvarn_view_supported(ctx.device, dst, &plan));
+    bool use_gqa_opt = mask && max_bias == 0.0f && plan.n_kv % FATTN_KQ_STRIDE == 0;
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 

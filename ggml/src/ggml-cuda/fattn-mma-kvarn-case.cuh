@@ -595,6 +595,9 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case(
         const ggml_cuda_fattn_kvarn_plan & plan,
         size_t nbytes_shared_total,
         bool use_logit_softcap) {
+    if (plan.kv_rows != nullptr) {
+        return false;
+    }
     if constexpr (DKQ != DV || (DKQ != 128 && DKQ != 256 && DKQ != 512)) {
         GGML_UNUSED_VARS(ctx, dst, plan, nbytes_shared_total, use_logit_softcap);
         return false;
@@ -627,12 +630,15 @@ static size_t ggml_cuda_fattn_kvarn_mma_shared_bytes(
     const size_t nbytes_shared_Q = ncols * (DKQ/2 + 4) * sizeof(half2);
     const size_t nbytes_shared_mask = ncols1 * (nbatch_fa/2 + 4) * sizeof(half2);
     const size_t nbytes_shared_combine = nwarps * cols_per_warp * (nbatch_combine + 4) * sizeof(half2);
+    const size_t nbytes_shared_kvarn_kv_rows = (nbatch_fa + 2) * sizeof(int);
     const size_t nbytes_shared_kvarn_rotated =
         6 * std::max(DKQ, DV) * sizeof(half) +
-        2 * (std::max(DKQ, DV) / GGML_CUDA_FATTN_KVARN_DIM) * sizeof(int);
+        2 * (std::max(DKQ, DV) / GGML_CUDA_FATTN_KVARN_DIM) * sizeof(int) +
+        nbytes_shared_kvarn_kv_rows;
     const size_t nbytes_shared_kvarn_original =
         3 * GGML_CUDA_FATTN_KVARN_DIM * sizeof(half) +
-        2 * nwarps * GGML_CUDA_FATTN_KVARN_DIM * sizeof(float);
+        2 * nwarps * GGML_CUDA_FATTN_KVARN_DIM * sizeof(float) +
+        nbytes_shared_kvarn_kv_rows;
     const size_t nbytes_shared_kvarn = has_original_domain ?
         nbytes_shared_kvarn_original : nbytes_shared_kvarn_rotated;
     const size_t nbytes_shared_KV_mask_kvarn = nbytes_shared_KV + nbytes_shared_mask + nbytes_shared_kvarn;
@@ -729,11 +735,12 @@ void ggml_cuda_flash_attn_ext_mma_kvarn_case(ggml_backend_cuda_context & ctx, gg
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
-    const size_t n_desc = (size_t) plan.n_stream * plan.n_kv_heads;
+    const int n_q_streams = plan.kv_rows ? (int) dst->src[0]->ne[3] : plan.n_stream;
+    const size_t n_desc = (size_t) n_q_streams * plan.n_kv_heads;
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> k_desc(pool, n_desc);
     ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> v_desc(pool, n_desc);
     ggml_cuda_fattn_kvarn_init_descs(plan, k_desc.get(), v_desc.get(),
-            k_original_domain ? 1 : 0, v_original_domain ? 1 : 0, stream);
+            k_original_domain ? 1 : 0, v_original_domain ? 1 : 0, stream, n_q_streams);
 
     ggml_tensor K_desc = *dst->src[1];
     ggml_tensor V_desc = *dst->src[2];
@@ -741,6 +748,10 @@ void ggml_cuda_flash_attn_ext_mma_kvarn_case(ggml_backend_cuda_context & ctx, gg
     V_desc.data = v_desc.get();
     K_desc.type = GGML_TYPE_F16;
     V_desc.type = GGML_TYPE_F16;
+    K_desc.ne[1] = plan.n_kv;
+    V_desc.ne[1] = plan.n_kv;
+    K_desc.ne[3] = n_q_streams;
+    V_desc.ne[3] = n_q_streams;
     K_desc.view_src = nullptr;
     V_desc.view_src = nullptr;
     K_desc.view_offs = 0;
@@ -786,8 +797,12 @@ void ggml_cuda_flash_attn_ext_mma_kvarn_case(ggml_backend_cuda_context & ctx, gg
 
     ggml_tensor * orig_k = dst->src[1];
     ggml_tensor * orig_v = dst->src[2];
+    ggml_tensor * orig_src5 = dst->src[5];
     dst->src[1] = &K_desc;
     dst->src[2] = &V_desc;
+    if (orig_src5 && orig_src5->type == GGML_TYPE_I32) {
+        dst->src[5] = nullptr;
+    }
     // need_f16_K=false, need_f16_V=false: KVarN K/V stay descriptor-backed.
     // Mixed prefill reconstructs original-domain V in the native loader.
     // use_sparse=false: record loads are not qualified for sparse gathers.
@@ -795,6 +810,7 @@ void ggml_cuda_flash_attn_ext_mma_kvarn_case(ggml_backend_cuda_context & ctx, gg
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, false, false, true, false, warp_size_host);
     dst->src[1] = orig_k;
     dst->src[2] = orig_v;
+    dst->src[5] = orig_src5;
 }
 
 #define DECL_FATTN_MMA_KVARN_CASE(DKQ, DV, ncols1, ncols2)                         \

@@ -9,8 +9,10 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-tail-request.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 #include <cinttypes>
 #include <set>
@@ -125,6 +127,32 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         size_t free;
         size_t total;
         ggml_backend_dev_memory(dev, &free, &total);
+
+        // On WDDM/CUDA, prefer min(cuda_free, nvml_free) via ggml_cuda_vram_budget_query
+        {
+            struct cuda_vram_budget_mirror {
+                uint32_t struct_size;
+                size_t   cuda_free;
+                size_t   cuda_total;
+                size_t   nvml_free;
+                size_t   nvml_total;
+                size_t   effective_free;
+                bool     nvml_valid;
+                bool     vmm_supported;
+                size_t   vmm_granularity;
+            };
+            using query_fn_t = bool (*)(ggml_backend_dev_t, cuda_vram_budget_mirror *);
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+                if (auto * qfn = reinterpret_cast<query_fn_t>(
+                        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_vram_budget_query"))) {
+                    cuda_vram_budget_mirror budget{};
+                    budget.struct_size = sizeof(budget);
+                    if (qfn(dev, &budget) && budget.effective_free < free) {
+                        free = budget.effective_free;
+                    }
+                }
+            }
+        }
 
         // Some non-GPU accelerator backends, such as BLAS, report 0/0 and rely on
         // the host-memory fallback. For GPU-like backends, keep 0/0 so --fit does
@@ -1061,12 +1089,39 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+    std::vector<size_t> effective_margins(margins, margins + llama_max_devices());
+    {
+        uint32_t headroom_mib = cparams->vram_headroom_mib;
+        if (headroom_mib == 0) {
+#ifdef _WIN32
+            headroom_mib = 1280u;
+#else
+            headroom_mib = 512u;
+#endif
+        }
+        bool headroom_env_set = false;
+        if (const char * env = std::getenv("BEEHIVE_VRAM_HEADROOM_MIB")) {
+            char * end = nullptr;
+            const unsigned long v = std::strtoul(env, &end, 10);
+            if (end != env && *end == '\0' && v <= UINT32_MAX) {
+                headroom_mib = (uint32_t) v;
+                headroom_env_set = true;
+            }
+        }
+        const size_t headroom_bytes = size_t(headroom_mib) * 1024u * 1024u;
+        constexpr size_t kDefaultFitMargin = size_t(1024u) * 1024u * 1024u;
+        for (size_t i = 0; i < effective_margins.size(); ++i) {
+            if (headroom_env_set || effective_margins[i] == kDefaultFitMargin) {
+                effective_margins[i] = std::max(effective_margins[i], headroom_bytes);
+            }
+        }
+    }
     try {
         // Preserve the upstream path exactly when no immutable Bee request is
         // attached. Only KVarN/precision-tail callers pay for exact validation.
         if (cparams->kv_tail_request == nullptr) {
             common_params_fit_impl(paths_model, mparams, cparams, tensor_split,
-                    tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
+                    tensor_buft_overrides, effective_margins.data(), n_ctx_min, extra, log_level);
         } else {
             const llama_model_params pristine_mparams = *mparams;
             const llama_context_params pristine_cparams = *cparams;
@@ -1075,8 +1130,7 @@ enum common_params_fit_status common_fit_params(
             const std::vector<llama_model_tensor_buft_override> pristine_overrides(
                     tensor_buft_overrides,
                     tensor_buft_overrides + llama_max_tensor_buft_overrides());
-            const std::vector<size_t> pristine_margins(
-                    margins, margins + llama_max_devices());
+            const std::vector<size_t> pristine_margins = effective_margins;
             std::vector<size_t> adjusted_margins = pristine_margins;
             std::vector<int64_t> original_free;
             common_bee_fit_retry_state retry_state;

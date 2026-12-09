@@ -742,8 +742,16 @@ struct common_params {
         /*.window_chunk        =*/ 0,
         /*.fail_if_unsupported =*/ true,
     };
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU (SIZE_MAX = auto), split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    int32_t moe_cache_elastic  = -1;   // CUDA VMM elastic MoE cache (-1 = auto, 0 = off, 1 = on)
+    uint32_t vram_headroom_mib =       // reserved GPU VRAM headroom in MiB (1280 Win32 WDDM, 512 Linux)
+#ifdef _WIN32
+        1280u;
+#else
+        512u;
+#endif
+    uint32_t kv_resident       = 0;    // QSA tiered KV resident token budget in VRAM (0 = full VRAM)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -859,6 +867,13 @@ struct common_params {
 
     std::string slot_save_path;
     std::string media_path; // path to directory for loading media files
+    int32_t video_max_frames = 0; // LFM3 max-frame cap; 0 = the model's default (LFM3-VL 768, LFM3-Omni 384).
+    bool bee_enabled = true;
+    std::vector<std::string> bee_models = {};
+    std::vector<std::string> bee_names = {};
+    std::vector<std::string> bee_mmprojs = {};
+    int32_t bee_kvarn_k = 0;
+    int32_t bee_kvarn_v = 0;
 
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 

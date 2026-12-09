@@ -73,7 +73,11 @@ ggml_cuda_fattn_kvarn_decode_plan_tile(
         const int group,
         const int group_pos_begin) {
     ggml_cuda_fattn_kvarn_decode_tile tile;
-    if (desc.swa || desc.read_indirect) {
+    if (desc.kv_rows != nullptr) {
+        tile.fast = false;
+        tile.pos_begin = 0;
+        tile.record_group = 0;
+    } else if (desc.swa || desc.read_indirect) {
         const int64_t e0 = desc.indices[token_begin];
         const int64_t e1 = desc.indices[token_end - 1];
         bool stage0;

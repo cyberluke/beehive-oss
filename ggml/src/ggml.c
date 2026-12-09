@@ -5652,11 +5652,22 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
     // TODO: check if vT can be multiplied by (k*qT)
 
-    if (kv_rows) {
+    const struct ggml_tensor * effective_kv_rows = kv_rows;
+    if (!effective_kv_rows) {
+        const struct ggml_tensor * kv_base = k;
+        while (kv_base && (kv_base->op == GGML_OP_PERMUTE || kv_base->op == GGML_OP_RESHAPE)) {
+            kv_base = kv_base->src[0];
+        }
+        if (kv_base && kv_base->op == GGML_OP_KVARN_VIEW && kv_base->src[3] && kv_base->src[3]->type == GGML_TYPE_I32) {
+            effective_kv_rows = kv_base->src[3];
+        }
+    }
+
+    if (effective_kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
-        GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
-        GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+        GGML_ASSERT(mask && mask->ne[0] == effective_kv_rows->ne[0]);
+        GGML_ASSERT(effective_kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(effective_kv_rows));
+        GGML_ASSERT(effective_kv_rows->ne[1] == q->ne[3] && effective_kv_rows->ne[2] == 1 && effective_kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
         GGML_ASSERT(v->ne[3] == 1);
     } else {
@@ -6935,6 +6946,13 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
+void ggml_lightning_indexer_set_top_k(
+        struct ggml_tensor * dst,
+        int32_t              n_top) {
+    GGML_ASSERT(dst != NULL && dst->op == GGML_OP_LIGHTNING_INDEXER);
+    ggml_set_op_params_i32(dst, 0, n_top);
+}
+
 // ggml_dsv4_hc_comb
 
 struct ggml_tensor * ggml_dsv4_hc_comb(
@@ -7325,6 +7343,182 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[4] = extra;
 
     return result;
+}
+
+struct ggml_tensor * ggml_top_k_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int64_t               n_kv,
+        int64_t               n_kv_rows) {
+    GGML_ASSERT(top_k != NULL && top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    const int64_t n_blk = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    const int64_t n_sel = top_k->ne[0] * n_blk + n_extra;
+    GGML_ASSERT(n_kv_rows >= n_sel && n_kv_rows <= INT32_MAX);
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_I32, n_kv_rows, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op = GGML_OP_TOP_K_MASK;
+    ggml_set_op_params_i32(result, 0, 1);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_kv);
+    const int32_t flags = (score ? 1 : 0) | (blocks ? 2 : 0) | (extra ? 4 : 0);
+    ggml_set_op_params_i32(result, 2, flags);
+
+    int idx = 0;
+    result->src[idx++] = top_k;
+    if (score)  { result->src[idx++] = score;  }
+    if (blocks) { result->src[idx++] = blocks; }
+    if (extra)  { result->src[idx++] = extra;  }
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_rows_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kv_rows,
+        struct ggml_tensor  * causal_mask,
+        int64_t               n_kv) {
+    GGML_ASSERT(kv_rows != NULL && kv_rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    if (causal_mask) {
+        GGML_ASSERT(causal_mask->type == GGML_TYPE_F16 || causal_mask->type == GGML_TYPE_F32);
+        GGML_ASSERT(causal_mask->ne[0] >= n_kv);
+        GGML_ASSERT(causal_mask->ne[1] == kv_rows->ne[1] &&
+                    causal_mask->ne[2] == kv_rows->ne[2] &&
+                    causal_mask->ne[3] == kv_rows->ne[3]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F16, kv_rows->ne[0], kv_rows->ne[1], kv_rows->ne[2], kv_rows->ne[3]);
+
+    result->op = GGML_OP_TOP_K_MASK;
+    ggml_set_op_params_i32(result, 0, 2);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_kv);
+    result->src[0] = kv_rows;
+    if (causal_mask) {
+        result->src[1] = causal_mask;
+    }
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_rows_tail_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kq_mask_tail,
+        struct ggml_tensor  * kv_rows,
+        struct ggml_tensor  * tail_bias_read_idxs,
+        int64_t               n_kv) {
+    GGML_ASSERT(kq_mask_tail != NULL && kq_mask_tail->type == GGML_TYPE_F16);
+    GGML_ASSERT(kv_rows != NULL && kv_rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(tail_bias_read_idxs != NULL && tail_bias_read_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(kq_mask_tail->ne[0] == tail_bias_read_idxs->ne[0]);
+    GGML_ASSERT(kq_mask_tail->ne[1] == kv_rows->ne[1]);
+    GGML_ASSERT(tail_bias_read_idxs->ne[1] == kv_rows->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F16, kq_mask_tail->ne[0], kq_mask_tail->ne[1], kq_mask_tail->ne[2], kq_mask_tail->ne[3]);
+
+    result->op = GGML_OP_TOP_K_MASK;
+    ggml_set_op_params_i32(result, 0, 3);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_kv);
+    result->src[0] = kq_mask_tail;
+    result->src[1] = kv_rows;
+    result->src[2] = tail_bias_read_idxs;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_tier_resolve(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * idxs,
+        struct ggml_tensor  * vram_k,
+        struct ggml_tensor  * vram_v,
+        struct ggml_tensor  * host_k,
+        struct ggml_tensor  * host_v,
+        struct ggml_tensor  * tier_meta,
+        struct ggml_tensor  * aux_idxs,
+        struct ggml_tensor  * dep0,
+        struct ggml_tensor  * dep1,
+        int32_t               submode,
+        int32_t               page_size) {
+    GGML_ASSERT(idxs != NULL && (idxs->type == GGML_TYPE_I32 || idxs->type == GGML_TYPE_I64));
+    GGML_ASSERT(vram_k != NULL && tier_meta != NULL && tier_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(submode >= 0 && submode <= 2);
+    GGML_ASSERT(page_size > 0);
+    if (submode == 1) {
+        GGML_ASSERT(aux_idxs != NULL && aux_idxs->type == idxs->type);
+    }
+
+    struct ggml_tensor * result = (submode == 1)
+            ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1)
+            : ggml_new_tensor_4d(ctx, idxs->type, idxs->ne[0], idxs->ne[1], idxs->ne[2], idxs->ne[3]);
+
+    result->op = GGML_OP_TOP_K_MASK;
+    ggml_set_op_params_i32(result, 0, 4);
+    ggml_set_op_params_i32(result, 1, submode);
+    ggml_set_op_params_i32(result, 2, page_size);
+    ggml_set_op_params_i32(result, 3, 0);
+
+    const uint64_t host_k_addr = host_k ? (uint64_t) (uintptr_t) host_k->data : 0ULL;
+    const uint64_t host_v_addr = host_v ? (uint64_t) (uintptr_t) host_v->data : 0ULL;
+    const int64_t  kv_size     = host_k ? host_k->ne[1] : 0LL;
+    const int64_t  host_k_nb1  = host_k ? (int64_t) host_k->nb[1] : 0LL;
+    const int64_t  host_v_nb1  = host_v ? (int64_t) host_v->nb[1] : 0LL;
+
+    memcpy(&result->op_params[4],  &host_k_addr, sizeof(uint64_t));
+    memcpy(&result->op_params[6],  &host_v_addr, sizeof(uint64_t));
+    memcpy(&result->op_params[8],  &kv_size,     sizeof(int64_t));
+    memcpy(&result->op_params[10], &host_k_nb1,  sizeof(int64_t));
+    memcpy(&result->op_params[12], &host_v_nb1,  sizeof(int64_t));
+
+    result->src[0] = idxs;
+    result->src[1] = vram_k;
+    result->src[2] = vram_v != NULL ? vram_v : vram_k;
+    result->src[3] = tier_meta;
+    int s = 4;
+    if (aux_idxs != NULL) {
+        result->src[s++] = aux_idxs;
+    }
+    if (dep0 != NULL) {
+        result->src[s++] = dep0;
+    }
+    if (dep1 != NULL) {
+        result->src[s++] = dep1;
+    }
+
+    return result;
+}
+
+void ggml_kvarn_view_set_kv_rows(
+        struct ggml_tensor * kvarn_view,
+        struct ggml_tensor * kv_rows) {
+    struct ggml_tensor * cur = kvarn_view;
+    while (cur != NULL && (cur->op == GGML_OP_PERMUTE || cur->op == GGML_OP_RESHAPE)) {
+        cur = cur->src[0];
+    }
+    GGML_ASSERT(cur != NULL && cur->op == GGML_OP_KVARN_VIEW);
+    GGML_ASSERT(kv_rows == NULL || kv_rows->type == GGML_TYPE_I32);
+    cur->src[3] = kv_rows;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

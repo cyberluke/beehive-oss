@@ -24,6 +24,7 @@ struct ggml_cuda_fattn_kvarn_desc {
     const uint8_t * records;
     const half    * stage;
     const int64_t * indices;
+    const int32_t * kv_rows;
     int n_record_heads;
     int live_group;
     int live_pos;
@@ -142,6 +143,7 @@ struct ggml_cuda_fattn_kvarn_plan_side {
 struct ggml_cuda_fattn_kvarn_plan {
     ggml_cuda_fattn_kvarn_plan_side k;
     ggml_cuda_fattn_kvarn_plan_side v;
+    const ggml_tensor * kv_rows = nullptr;
     int head_dim   = 0;
     int n_kv       = 0;
     int n_kv_heads = 0;
@@ -272,10 +274,6 @@ static inline bool ggml_cuda_fattn_kvarn_view_supported(
         const ggml_tensor * dst,
         ggml_cuda_fattn_kvarn_plan * out = nullptr) {
     GGML_UNUSED(device);
-    // Row-list indirection is qualified only for ordinary dense K/V.
-    if (dst && dst->src[5] && dst->src[5]->type == GGML_TYPE_I32) {
-        return false;
-    }
     if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[0] == nullptr ||
             dst->src[1] == nullptr || dst->src[2] == nullptr) {
         return false;
@@ -335,6 +333,23 @@ static inline bool ggml_cuda_fattn_kvarn_view_supported(
         plan.k.view->ne[2] != plan.n_kv || plan.v.view->ne[2] != plan.n_kv ||
         plan.k.view->ne[3] != plan.n_stream || plan.v.view->ne[3] != plan.n_stream) {
         return false;
+    }
+
+    const ggml_tensor * kv_rows = nullptr;
+    if (dst->src[5] != nullptr && dst->src[5]->type == GGML_TYPE_I32) {
+        kv_rows = dst->src[5];
+    } else if (plan.k.view->src[3] != nullptr && plan.k.view->src[3]->type == GGML_TYPE_I32) {
+        kv_rows = plan.k.view->src[3];
+    }
+    if (kv_rows != nullptr) {
+        if (plan.n_stream != 1 || plan.k.swa || plan.v.swa ||
+                plan.k.read_indirect || plan.v.read_indirect ||
+                kv_rows->ne[1] != Q->ne[3] || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||
+                !ggml_is_contiguous(kv_rows) || kv_rows->ne[0] <= 0) {
+            return false;
+        }
+        plan.kv_rows = kv_rows;
+        plan.n_kv = (int) kv_rows->ne[0];
     }
 
     if (out != nullptr) {

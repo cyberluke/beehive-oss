@@ -518,6 +518,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 const bool rotated = domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED ||
                     (domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_AUTO && src0->ne[1] == 1);
                 const bool tail_ok = op->src[5] == nullptr ||
+                    (op->src[5]->type == GGML_TYPE_I32 && op->src[6] == nullptr) ||
                     (op->src[6] != nullptr && op->src[7] != nullptr &&
                      op->src[8] != nullptr && op->src[9] != nullptr &&
                      (op->src[5]->type == GGML_TYPE_F16 || op->src[5]->type == GGML_TYPE_BF16) &&

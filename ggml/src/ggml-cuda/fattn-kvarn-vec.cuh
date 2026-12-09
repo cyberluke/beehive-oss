@@ -21,7 +21,7 @@ struct ggml_cuda_fattn_kvarn_vec_ref {
 static __device__ __forceinline__ ggml_cuda_fattn_kvarn_vec_ref
 ggml_cuda_fattn_kvarn_vec_resolve(
         const ggml_cuda_fattn_kvarn_desc & desc,
-        const int token,
+        int token,
         const int n_kv) {
     ggml_cuda_fattn_kvarn_vec_ref ref = {};
     if (token < 0 || token >= n_kv) {
@@ -29,7 +29,13 @@ ggml_cuda_fattn_kvarn_vec_resolve(
     }
 
     int group;
-    if (desc.swa || desc.read_indirect) {
+    if (desc.kv_rows != nullptr) {
+        const int32_t cell = desc.kv_rows[token];
+        if (cell < 0) {
+            return ref;
+        }
+        token = cell;
+    } else if (desc.swa || desc.read_indirect) {
         const int64_t encoded = desc.indices[token];
         if (encoded == -1) {
             return ref;

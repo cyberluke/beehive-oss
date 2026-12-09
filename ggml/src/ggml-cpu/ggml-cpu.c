@@ -6900,6 +6900,36 @@ int ggml_cpu_has_avx_vnni(void) {
 #endif
 }
 
+GGML_BACKEND_API int ggml_cpu_has_avx_vnni_int8(void);
+int ggml_cpu_has_avx_vnni_int8(void) {
+#if defined(__AVXVNNIINT8__)
+    if (!ggml_topology_get_isa_caps().avx2) {
+        return 0;
+    }
+#if defined(_MSC_VER)
+    int info[4] = { 0, 0, 0, 0 };
+    __cpuid(info, 0);
+    if (info[0] >= 7) {
+        __cpuidex(info, 7, 1);
+        return (info[3] & (1 << 4)) ? 1 : 0;
+    }
+    return 0;
+#elif defined(__x86_64__)
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax >= 7) {
+        __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(1));
+        return (edx & (1u << 4)) ? 1 : 0;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+#else
+    return 0;
+#endif
+}
+
 int ggml_cpu_has_avx2(void) {
 #if defined(__AVX2__)
     return ggml_topology_get_isa_caps().avx2 ? 1 : 0;
