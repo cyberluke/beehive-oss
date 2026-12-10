@@ -186,6 +186,8 @@ public:
     //
 
     bool next()  override;
+    bool rewind() override;
+    void set_layerwise(bool active) override { lw_active = active; }
     bool apply() override;
 
     llama_memory_status  get_status() const override;
@@ -229,4 +231,17 @@ private:
     //
 
     const bool is_full = false;
+
+    bool lw_active = false;
+    bool replay    = false;
+
+    struct state_snap {
+        std::vector<llama_memory_recurrent::mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+        uint32_t head = 0;
+        uint32_t n    = 0;
+        uint32_t used = 0;
+        int32_t  rs_z = -1;
+    };
+    std::vector<state_snap> snapshots;
 };

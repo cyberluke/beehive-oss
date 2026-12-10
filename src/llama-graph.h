@@ -992,6 +992,12 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    int32_t lw_il0 = 0;
+    int32_t lw_il1 = -1;
+    ggml_tensor * lw_resid = nullptr;
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lw_weights = nullptr;
+    int32_t lw_i0 = 0;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1092,7 +1098,12 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            lw_il0     == other.lw_il0     &&
+            lw_il1     == other.lw_il1     &&
+            lw_resid   == other.lw_resid   &&
+            lw_weights == other.lw_weights &&
+            lw_i0      == other.lw_i0;
     }
 };
 
@@ -1273,6 +1284,12 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+
+    const int32_t lw_il0;
+    const int32_t lw_il1;
+    ggml_tensor * lw_resid;
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lw_weights;
+    const int32_t lw_i0;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1745,6 +1762,12 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    int32_t lw_begin() const { return lw_il0; }
+    int32_t lw_end()   const { return lw_il1 < 0 ? hparams.n_layer() : std::min<int32_t>(lw_il1, hparams.n_layer()); }
+    ggml_tensor * lw_weight(ggml_tensor * w) const;
+    ggml_tensor * build_lw_inp() const;
+    bool build_lw_out(ggml_tensor * cur) const;
 
     //
     // dense (out)

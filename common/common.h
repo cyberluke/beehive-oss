@@ -397,6 +397,8 @@ struct common_params_speculative_draft {
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+
+    std::string target_model_path; // target GGUF path for diagnostic weight breakdown
 };
 
 struct common_params_speculative_ngram_mod {
@@ -458,6 +460,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     common_params_speculative_suffix suffix;
+
+    int32_t n_busy_max = 0; // start new drafts only while at most this many slots are busy (0 = no limit)
 
     // Adaptive DFlash draft horizon.  "profit" is the only retained Bee
     // controller; the old fringe controller was coupled to the retired fork

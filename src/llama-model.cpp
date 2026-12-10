@@ -3955,13 +3955,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                         kvarn_tail_type, 0, false, params.kv_tail_rollback_tokens,
                                         params.kv_tail_native_exact ? cparams.n_ctx : 0);
                             } else {
+                                const uint32_t req_kv_resident = llama_kv_resident_scope::is_forced()
+                                        ? llama_kv_resident_scope::current()
+                                        : (llama_kv_resident_scope::current() > 0
+                                            ? llama_kv_resident_scope::current()
+                                            : cparams.kv_resident);
                                 auto kvarn_attn = std::make_unique<llama_kv_cache_kvarn>(
                                         *this, hparams, params.kvarn, cparams.offload_kqv,
                                         cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,
                                         cparams.n_batch, cparams.n_ubatch, 1, hparams.n_swa,
                                         hparams.swa_type, filter_attn, nullptr, params.kv_tail_tokens,
                                         kvarn_tail_type, params.kv_tail_tokens_requested,
-                                        params.kv_tail_rollback_tokens);
+                                        params.kv_tail_rollback_tokens, req_kv_resident);
                                 // QSA's index cache mirrors the attention cells cell for cell,
                                 // which the compact read plan's reordered rows cannot represent.
                                 if (needs_mem_idx && filter_idx) {
@@ -4124,13 +4129,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                         kvarn_tail_type, 0, false, params.kv_tail_rollback_tokens,
                                         params.kv_tail_native_exact ? cparams.n_ctx : 0);
                             } else {
+                                const uint32_t req_kv_resident = llama_kv_resident_scope::is_forced()
+                                        ? llama_kv_resident_scope::current()
+                                        : (llama_kv_resident_scope::current() > 0
+                                            ? llama_kv_resident_scope::current()
+                                            : cparams.kv_resident);
                                 res = new llama_kv_cache_kvarn(
                                         *this, hparams, params.kvarn, cparams.offload_kqv,
                                         cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,
                                         cparams.n_batch, cparams.n_ubatch, 1, hparams.n_swa,
                                         hparams.swa_type, filter, reuse, params.kv_tail_tokens,
                                         kvarn_tail_type, params.kv_tail_tokens_requested,
-                                        params.kv_tail_rollback_tokens);
+                                        params.kv_tail_rollback_tokens, req_kv_resident);
                             }
                         } else {
                             res = new llama_kv_cache(

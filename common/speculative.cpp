@@ -3,6 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -205,6 +206,8 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
+    std::vector<uint8_t> skip_catchup; // per seq, copied from the draft params before each process()/begin() call
+
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
     virtual ~common_speculative_impl() = default;
@@ -216,6 +219,21 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    virtual void get_vram_scratch_info(
+            bool   & is_mtp,
+            bool   & is_dflash2,
+            bool   & shared_mem,
+            size_t & h_nextn_dev_batch_bytes,
+            size_t & h_nextn_dev_seq_bytes,
+            size_t & layer_inp_dev_bytes) const {
+        is_mtp                  = false;
+        is_dflash2              = false;
+        shared_mem              = false;
+        h_nextn_dev_batch_bytes = 0;
+        h_nextn_dev_seq_bytes   = 0;
+        layer_inp_dev_bytes     = 0;
+    }
 
     virtual bool adaptive_dm_supported() const { return false; }
     virtual bool adaptive_dm_gate_only() const { return false; }
@@ -1233,11 +1251,29 @@ public:
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
-        if (pos_max < N - 1) {
+        const bool is_skipped = (size_t) seq_id < skip_catchup.size() && skip_catchup[seq_id] != 0;
+        if (pos_max < N - 1 && !is_skipped) {
             LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
                     "Drafts may degrade.\n",
                     __func__, (int) pos_max, N - 1);
         }
+    }
+
+    void get_vram_scratch_info(
+            bool   & is_mtp,
+            bool   & is_dflash2,
+            bool   & shared_mem,
+            size_t & h_nextn_dev_batch_bytes,
+            size_t & h_nextn_dev_seq_bytes,
+            size_t & layer_inp_dev_bytes) const override {
+        is_mtp                  = false;
+        is_dflash2              = (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+        shared_mem              = false;
+        h_nextn_dev_batch_bytes = 0;
+        h_nextn_dev_seq_bytes   = 0;
+        layer_inp_dev_bytes     = (use_dev_features && params.ctx_tgt)
+            ? (size_t) target_layer_ids_n * (size_t) n_embd_tgt * (size_t) llama_n_batch(params.ctx_tgt) * sizeof(float)
+            : 0;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -1273,11 +1309,16 @@ public:
 
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
+        auto * mem_dft = llama_get_memory(ctx_dft);
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
+        auto skipped = [&](llama_seq_id s) {
+            return s >= 0 && (size_t) s < skip_catchup.size() && skip_catchup[s] != 0;
+        };
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
+            if (i_batch_beg[seq_id] < 0 || skipped(seq_id)) {
                 continue;
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
@@ -1287,6 +1328,15 @@ public:
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            // a skipped catch-up leaves a position gap in the drafter memory; reset before re-syncing
+            if (mem_dft) {
+                const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                const llama_pos first_pos = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                if (p_max >= 0 && p_max < first_pos - 1) {
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -1380,6 +1430,13 @@ public:
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (auto * mem_dft = llama_get_memory(ctx_dft)) {
+                const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                if (p_max >= 0 && p_max < dp.pos0 - 1) {
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                }
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -1839,6 +1896,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (auto * mem_dft = llama_get_memory(ctx_dft)) {
+                const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                if (p_max >= 0 && p_max < dp.pos0 - 1) {
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                }
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -2372,14 +2436,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const bool is_skipped = !chain_heads && seq_id >= 0 && (size_t) seq_id < skip_catchup.size() && skip_catchup[seq_id] != 0;
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        if (pos_max < N - 1 && !is_mem_shared && !is_skipped) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
         }
+    }
+
+    void get_vram_scratch_info(
+            bool   & is_mtp,
+            bool   & is_dflash2,
+            bool   & shared_mem,
+            size_t & h_nextn_dev_batch_bytes,
+            size_t & h_nextn_dev_seq_bytes,
+            size_t & layer_inp_dev_bytes) const override {
+        is_mtp                  = true;
+        is_dflash2              = false;
+        shared_mem              = is_mem_shared;
+        h_nextn_dev_batch_bytes = dev_rows ? (size_t) n_embd * (size_t) n_batch_tgt * sizeof(float) : 0;
+        h_nextn_dev_seq_bytes   = (dev_rows && params.ctx_tgt)
+            ? (size_t) n_embd * (size_t) llama_n_seq_max(params.ctx_tgt) * sizeof(float)
+            : 0;
+        layer_inp_dev_bytes     = 0;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2427,6 +2509,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        auto skipped = [&](llama_seq_id s) {
+            return !chain_heads && s >= 0 && (size_t) s < skip_catchup.size() && skip_catchup[s] != 0;
+        };
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             batch.clear();
@@ -2436,7 +2522,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
+                    if (i_batch_beg[seq_id] >= 0 && !skipped(seq_id)) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
                     }
                 }
@@ -2449,7 +2535,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
-                if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+                if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || skipped(seq_id)) {
                     continue;
                 }
 
@@ -2475,10 +2561,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            // a skipped catch-up leaves a position gap in the drafter memory, and the batch must continue at pos_max + 1
+            // clear such a sequence, so it starts again (drafts are weaker until it has history again)
+            if (mem_dft) {
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (i_batch_beg[s] < 0 || skipped(s)) {
+                        continue;
+                    }
+                    const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, s);
+                    if (p_max >= 0 && p_max < batch_in.tokens[i_batch_beg[s]].pos[0] - 1) {
+                        llama_memory_seq_rm(mem_dft, s, -1, -1);
+                    }
+                }
+            }
+
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         if (i_batch_beg[seq_id] < 0) {
                             continue;
@@ -2507,6 +2606,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (seq_k[seq_id].empty()) {
+                continue;
+            }
+
+            // a skipped sequence does not draft in this step, so accept() does not read its rows
+            if (skipped(seq_id)) {
+                verify_h_rows[seq_id] = 0;
+                verify_row0[seq_id] = -1;
+                verify_pos[seq_id].clear();
                 continue;
             }
 
@@ -2608,6 +2715,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            // a skipped catch-up can leave a position gap, see process()
+            if (!is_mem_shared) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                if (mem_dft) {
+                    const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                    if (p_max >= 0 && p_max < dp.pos0 - 1) {
+                        llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                    }
+                }
             }
 
             n_drafting++;
@@ -4224,6 +4342,7 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     if (pimpl->context) {
+        params.speculative.draft.target_model_path = params.model.path;
         LOG_INF("%s: target context: n_batch=%u, n_ubatch=%u; draft context: n_batch=%u, n_ubatch=%u\n",
                 __func__, llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt),
                 llama_n_batch(pimpl->context.get()), llama_n_ubatch(pimpl->context.get()));
@@ -4462,6 +4581,147 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
     }
 
+    for (const auto & impl : result->impls) {
+        bool   is_mtp                  = false;
+        bool   is_dflash2              = false;
+        bool   shared_mem              = false;
+        size_t h_nextn_dev_batch_bytes = 0;
+        size_t h_nextn_dev_seq_bytes   = 0;
+        size_t layer_inp_dev_bytes     = 0;
+        impl->get_vram_scratch_info(
+                is_mtp, is_dflash2, shared_mem,
+                h_nextn_dev_batch_bytes, h_nextn_dev_seq_bytes, layer_inp_dev_bytes);
+        if ((!is_mtp && !is_dflash2) || params.draft.ctx_dft == nullptr) {
+            continue;
+        }
+
+        const llama_context * ctx_dft = params.draft.ctx_dft;
+        const llama_context * ctx_tgt = params.draft.ctx_tgt;
+        const llama_model   * model_dft = llama_get_model(ctx_dft);
+        const llama_model   * model_tgt = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
+        const int32_t         n_layer_trunk = model_tgt ? llama_model_n_layer(model_tgt) : 0;
+
+        size_t model_total_bytes = 0;
+        size_t state_total_bytes = 0;
+        size_t compute_scratch_bytes = 0;
+        for (const auto & [buft, data] : llama_get_memory_breakdown(ctx_dft)) {
+            (void) buft;
+            model_total_bytes     += data.model;
+            state_total_bytes     += data.context;
+            compute_scratch_bytes += data.compute;
+        }
+
+        size_t kv_bytes        = 0;
+        size_t mem_idx_bytes   = 0;
+        size_t recurrent_bytes = 0;
+        if (const llama_memory_t mem_dft = llama_get_memory(ctx_dft)) {
+            for (const ggml_tensor * t : llama_memory_get_tensors(mem_dft)) {
+                if (!t) {
+                    continue;
+                }
+                const size_t nbytes = ggml_nbytes(t);
+                if (std::strstr(t->name, "idx_") != nullptr || std::strstr(t->name, "lid_") != nullptr) {
+                    mem_idx_bytes += nbytes;
+                } else if (std::strstr(t->name, "cache_r_") != nullptr ||
+                           std::strstr(t->name, "cache_s_") != nullptr ||
+                           std::strstr(t->name, "cache_sp") != nullptr ||
+                           std::strstr(t->name, "cache_ple_r_") != nullptr) {
+                    recurrent_bytes += nbytes;
+                } else {
+                    kv_bytes += nbytes;
+                }
+            }
+        }
+        const llama_kv_memory_stats kv_stats = llama_get_kv_memory_stats(ctx_dft);
+        if (kv_bytes == 0 && kv_stats.resident_bytes() > 0) {
+            kv_bytes = kv_stats.resident_bytes();
+        }
+        const size_t known_state_bytes = kv_bytes + mem_idx_bytes + recurrent_bytes;
+        const size_t moe_cache_bytes = state_total_bytes > known_state_bytes
+            ? state_total_bytes - known_state_bytes
+            : 0;
+        if (state_total_bytes == 0 && known_state_bytes > 0) {
+            state_total_bytes = known_state_bytes;
+        }
+
+        size_t embd_out_bytes    = 0;
+        size_t nextn_exps_bytes  = 0;
+        size_t nextn_dense_bytes = 0;
+        const std::string & gguf_path = is_mtp ? params.draft.target_model_path : params.draft.mparams.path;
+        if (!gguf_path.empty()) {
+            struct gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+            if (struct gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gparams)) {
+                const int64_t n_tensors = gguf_get_n_tensors(gctx);
+                for (int64_t ti = 0; ti < n_tensors; ++ti) {
+                    const char * tname = gguf_get_tensor_name(gctx, ti);
+                    const size_t tsize = gguf_get_tensor_size(gctx, ti);
+                    if (!tname) {
+                        continue;
+                    }
+                    if (std::strncmp(tname, "token_embd.", 11) == 0 ||
+                        std::strncmp(tname, "output.", 7) == 0 ||
+                        std::strncmp(tname, "output_norm.", 12) == 0 ||
+                        std::strcmp(tname, "d2t") == 0 ||
+                        std::strstr(tname, "selector_") != nullptr) {
+                        embd_out_bytes += tsize;
+                    } else if (is_mtp) {
+                        if (std::strncmp(tname, "blk.", 4) == 0) {
+                            const int32_t il = std::atoi(tname + 4);
+                            if (il >= n_layer_trunk) {
+                                if (std::strstr(tname, "_exps") != nullptr) {
+                                    nextn_exps_bytes += tsize;
+                                } else {
+                                    nextn_dense_bytes += tsize;
+                                }
+                            }
+                        }
+                    } else {
+                        if (std::strstr(tname, "_exps") != nullptr) {
+                            nextn_exps_bytes += tsize;
+                        } else {
+                            nextn_dense_bytes += tsize;
+                        }
+                    }
+                }
+                gguf_free(gctx);
+            }
+        }
+
+        const double to_mib = 1.0 / (1024.0 * 1024.0);
+        const uint32_t n_ctx_dft     = llama_n_ctx(ctx_dft);
+        const uint32_t n_ctx_seq_dft = llama_n_ctx_seq(ctx_dft);
+        const uint32_t n_seq_dft     = std::max<uint32_t>(1, n_seq);
+        const uint32_t n_rs_seq_tgt  = ctx_tgt ? llama_n_rs_seq(ctx_tgt) : 0;
+        const size_t   h_nextn_total = h_nextn_dev_batch_bytes + h_nextn_dev_seq_bytes;
+        const size_t   exec_total    = compute_scratch_bytes + h_nextn_total + layer_inp_dev_bytes;
+        const size_t   private_weights = is_mtp ? 0 : model_total_bytes;
+        const size_t   used_weights    = is_mtp
+            ? (embd_out_bytes + nextn_exps_bytes + nextn_dense_bytes)
+            : (private_weights > 0 ? private_weights : (embd_out_bytes + nextn_exps_bytes + nextn_dense_bytes));
+        const double   per_slot_state_bytes = shared_mem ? 0.0 : (double) state_total_bytes / (double) n_seq_dft;
+        const char   * weight_kind = is_mtp ? "shared_with_target" : "private_draft";
+        const int32_t  mtp_blk_id  = is_mtp ? n_layer_trunk : (model_dft ? llama_model_n_layer(model_dft) : 0);
+
+        LOG_INF("[BEEHIVE_MTP_BREAKDOWN] mode=%s n_seq=%u n_ctx=%u n_ctx_seq=%u n_rs_seq=%u "
+                "weights_mib=%.2f (%s: embd_output=%.2f blk.%d_experts=%.2f dense=%.2f private=%.2f shared_across_n_slots=yes) "
+                "per_seq_state_mib=%.2f (total=%.2f: kv=%.2f mem_idx=%.2f recurrent=%.2f moe_cache=%.2f shared_mem=%s scales_per_n_seq=%s) "
+                "exec_scratch_mib=%.2f (compute_scratch=%.2f [shared_across_n_slots=yes] h_nextn_dev=%.2f [batch_shared=%.2f seq_scaled=%.2f] layer_inp_dev=%.2f [shared_across_n_slots=yes])\n",
+                common_speculative_type_to_str(impl->type).c_str(),
+                n_seq_dft, n_ctx_dft, n_ctx_seq_dft, n_rs_seq_tgt,
+                used_weights * to_mib, weight_kind,
+                embd_out_bytes * to_mib, mtp_blk_id, nextn_exps_bytes * to_mib, nextn_dense_bytes * to_mib,
+                private_weights * to_mib,
+                per_slot_state_bytes * to_mib,
+                state_total_bytes * to_mib,
+                kv_bytes * to_mib, mem_idx_bytes * to_mib, recurrent_bytes * to_mib, moe_cache_bytes * to_mib,
+                shared_mem ? "yes" : "no",
+                shared_mem ? "no" : (n_rs_seq_tgt > 0 ? "yes_kv_and_n_rs_seq" : "yes_kv_pool"),
+                exec_total * to_mib,
+                compute_scratch_bytes * to_mib,
+                h_nextn_total * to_mib, h_nextn_dev_batch_bytes * to_mib, h_nextn_dev_seq_bytes * to_mib,
+                layer_inp_dev_bytes * to_mib);
+    }
+
     return result.release();
 }
 
@@ -4488,6 +4748,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     for (auto & impl : spec->impls) {
+        impl->skip_catchup.resize(spec->dparams.size());
+        for (size_t s = 0; s < spec->dparams.size(); ++s) {
+            impl->skip_catchup[s] = spec->dparams[s].skip_catchup ? 1 : 0;
+        }
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
@@ -4502,6 +4766,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     for (auto & impl : spec->impls) {
+        impl->skip_catchup.resize(spec->dparams.size());
+        for (size_t s = 0; s < spec->dparams.size(); ++s) {
+            impl->skip_catchup[s] = spec->dparams[s].skip_catchup ? 1 : 0;
+        }
         result = result && impl->process(batch);
     }
 

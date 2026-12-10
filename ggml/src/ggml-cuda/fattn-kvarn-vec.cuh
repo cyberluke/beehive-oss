@@ -92,8 +92,10 @@ static __device__ __forceinline__ float ggml_cuda_fattn_kvarn_vec_load(
         return 0.0f;
     }
 
-    const uint8_t * record = desc.records +
-        ((int64_t) ref.record_group * desc.n_record_heads + record_head) * desc.record_bytes;
+    const uint8_t * record = ggml_cuda_fattn_kvarn_record_ptr(desc, ref.record_group, record_head);
+    if (record == nullptr) {
+        return 0.0f;
+    }
     constexpr int payload_bytes =
         GGML_CUDA_FATTN_KVARN_DIM * GGML_CUDA_FATTN_KVARN_DIM * BITS / 8;
     const half * scale_axis = (const half *) (record + payload_bytes);

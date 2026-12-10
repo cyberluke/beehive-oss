@@ -178,7 +178,11 @@ ggml_cuda_fattn_kvarn_resolve_token(
     out.stage_pos = stage_pos;
     if (from_record) {
         // NOTE: record_head (slice) is applied by the caller.
-        out.record = desc.records + (int64_t) record_group * desc.n_record_heads * desc.record_bytes;
+        out.record = ggml_cuda_fattn_kvarn_record_ptr(desc, record_group, 0);
+        if (out.record == nullptr) {
+            out.from_record = false;
+            return out;
+        }
         const int payload_bytes = GGML_CUDA_FATTN_KVARN_DIM * GGML_CUDA_FATTN_KVARN_DIM * desc.bits / 8;
         out.scale_axis = (const half *) (out.record + payload_bytes);
         out.zp_axis = out.scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
@@ -276,9 +280,10 @@ static __device__ __forceinline__ float ggml_cuda_fattn_kvarn_load_rotated(
     if (!from_record) {
         return 0.0f;
     }
-
-    const uint8_t * record = desc.records +
-        ((int64_t) record_group * desc.n_record_heads + record_head) * desc.record_bytes;
+    const uint8_t * record = ggml_cuda_fattn_kvarn_record_ptr(desc, record_group, record_head);
+    if (record == nullptr) {
+        return 0.0f;
+    }
     const int rows = desc.value ? GGML_CUDA_FATTN_KVARN_DIM : desc.record_dim;
     const int cols = desc.value ? desc.record_dim : GGML_CUDA_FATTN_KVARN_DIM;
     const int payload_bytes = desc.record_dim * GGML_CUDA_FATTN_KVARN_DIM * desc.bits / 8;

@@ -435,10 +435,11 @@ static __global__ void ggml_cuda_fattn_kvarn_decode_mma_kernel(
     const uint8_t * v_records[SLICES];
 #pragma unroll
     for (int slice = 0; slice < SLICES; ++slice) {
-        k_records[slice] = k_desc.records +
-            ((int64_t) record_group_k * k_desc.n_record_heads + k_desc.head_base + slice) * k_desc.record_bytes;
-        v_records[slice] = v_desc.records +
-            ((int64_t) record_group_v * v_desc.n_record_heads + v_desc.head_base + slice) * v_desc.record_bytes;
+        k_records[slice] = ggml_cuda_fattn_kvarn_record_ptr(k_desc, record_group_k, k_desc.head_base + slice);
+        v_records[slice] = ggml_cuda_fattn_kvarn_record_ptr(v_desc, record_group_v, v_desc.head_base + slice);
+        if (k_records[slice] == nullptr || v_records[slice] == nullptr) {
+            return;
+        }
     }
 
     for (int qt = 0; qt < Q_TILE; ++qt) {

@@ -19236,17 +19236,50 @@ static void ggml_compute_forward_top_k_rows(
 static void ggml_compute_forward_kv_rows_mask(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    const int64_t n_kv = ggml_get_op_params_i32(dst, 1);
-    const ggml_tensor * kv_rows     = dst->src[0];
-    const ggml_tensor * causal_mask = dst->src[1];
+    const int64_t n_kv         = ggml_get_op_params_i32(dst, 1);
+    const int32_t exclude_tail = ggml_get_op_params_i32(dst, 2);
+    const ggml_tensor * kv_rows = dst->src[0];
     const int64_t n_kv_rows = dst->ne[0];
 
     const int ith = params->ith;
     const int nth = params->nth;
-    const int64_t nr = ggml_nrows(dst);
 
     const ggml_fp16_t zero = GGML_CPU_FP32_TO_FP16(0.0f);
     const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    if (exclude_tail == 1) {
+        const ggml_tensor * kq_mask_tail = dst->src[1];
+        const ggml_tensor * bias_idxs    = dst->src[2];
+        const int64_t tail_stride = kq_mask_tail->ne[0];
+        const int64_t n_tokens    = dst->ne[1];
+        for (int64_t t = ith; t < n_tokens; t += nth) {
+            const int32_t     * rows_row = (const int32_t *)     ((const char *) kv_rows->data      + t * kv_rows->nb[1]);
+            const ggml_fp16_t * mask_row = (const ggml_fp16_t *) ((const char *) kq_mask_tail->data + t * kq_mask_tail->nb[1]);
+            const int32_t     * bias_row = (const int32_t *)     ((const char *) bias_idxs->data    + t * bias_idxs->nb[1]);
+            ggml_fp16_t       * dst_row  = (ggml_fp16_t *)       ((char *)       dst->data          + t * dst->nb[1]);
+
+            for (int64_t r = 0; r < n_kv_rows; ++r) {
+                const int32_t c = rows_row[r];
+                ggml_fp16_t out = ninf;
+                if (c >= 0 && c < n_kv) {
+                    bool excluded = false;
+                    for (int64_t s = 0; s < tail_stride; ++s) {
+                        if (GGML_CPU_FP16_TO_FP32(mask_row[s]) > -INFINITY &&
+                                int64_t(bias_row[s]) - t * n_kv == int64_t(c)) {
+                            excluded = true;
+                            break;
+                        }
+                    }
+                    out = excluded ? ninf : zero;
+                }
+                dst_row[r] = out;
+            }
+        }
+        return;
+    }
+
+    const ggml_tensor * causal_mask = dst->src[1];
+    const int64_t nr = ggml_nrows(dst);
 
     for (int64_t ir = ith; ir < nr; ir += nth) {
         const int64_t i1 = ir % dst->ne[1];

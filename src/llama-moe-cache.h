@@ -36,6 +36,25 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+enum llama_lw_cache_policy {
+    LLAMA_LW_CACHE_OFF   = 0,
+    LLAMA_LW_CACHE_FIXED = 1,
+    LLAMA_LW_CACHE_ADMIT = 2,
+};
+
+struct llama_moe_cache_lw_stats {
+    llama_lw_cache_policy policy = LLAMA_LW_CACHE_OFF;
+    size_t resident_slots        = 0;
+    size_t resident_bytes        = 0;
+    size_t admitted_count        = 0;
+    size_t total_admitted_count  = 0;
+    size_t active_slots          = 0;
+    size_t admit_budget          = 0;
+    size_t prepare_h2d_bytes     = 0;
+    size_t batch_d2d_bytes       = 0;
+    size_t batch_h2d_bytes       = 0;
+};
+
 struct llama_moe_cache_stats {
     size_t hits_small           = 0;
     size_t misses_small         = 0;
@@ -112,6 +131,26 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    // layer-wise prefill expert retention policy (BEEHIVE_LW_CACHE_POLICY=off|fixed|admit)
+    void set_lw_policy(llama_lw_cache_policy policy);
+    llama_lw_cache_policy get_lw_policy() const;
+
+    // prepare the cache at the start of an lw batch (after any shrink_for_prefill); returns resident slots
+    size_t lw_prepare(ggml_backend_t bc, llama_lw_cache_policy policy);
+
+    // copy cached experts D2D to dst, or under LLAMA_LW_CACHE_ADMIT admit misses up to batch budget
+    int64_t copy_or_admit_experts(
+            ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
+            int64_t e, int64_t last,
+            size_t * out_admitted = nullptr, size_t * out_h2d_bytes = nullptr);
+
+    // flush dirty device_slot_map tensors and sync host LRU state to device_lru after an lw batch
+    void lw_finish(ggml_backend_t bc);
+
+    llama_moe_cache_lw_stats get_lw_stats() const;
+    int32_t get_expert_slot(int32_t il, int32_t e) const;
+    float   get_expert_crf(int32_t il, int32_t e) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

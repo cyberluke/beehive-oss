@@ -676,6 +676,32 @@ uint32_t kvarn_record_groups_per_stream(uint32_t kv_size, uint32_t n_ubatch, uin
     return std::max<uint32_t>(1u, visible_groups + in_flight_groups - 1u);
 }
 
+uint32_t kvarn_tier_resident_groups(
+        uint32_t kv_resident_tokens,
+        bool offload,
+        bool swa,
+        uint32_t n_stream,
+        uint32_t n_groups_per_stream,
+        uint32_t tail_groups,
+        uint32_t n_ubatch) {
+    if (kv_resident_tokens == 0 && !llama_kv_resident_scope::is_forced()) {
+        if (const char * env = std::getenv("BEEHIVE_KV_RESIDENT")) {
+            char * end = nullptr;
+            const unsigned long val = std::strtoul(env, &end, 10);
+            if (end != env && val > 0 && val <= UINT32_MAX) {
+                kv_resident_tokens = (uint32_t) val;
+            }
+        }
+    }
+    if (kv_resident_tokens == 0 || !offload || swa || n_stream != 1u) {
+        return n_groups_per_stream;
+    }
+    const uint32_t req_groups = (kv_resident_tokens + KVAR_N_GROUP - 1u) / KVAR_N_GROUP;
+    const uint32_t ubatch_groups = std::max<uint32_t>(1u, (n_ubatch + KVAR_N_GROUP - 1u) / KVAR_N_GROUP);
+    const uint32_t min_groups = std::max<uint32_t>(4u, std::max<uint32_t>(tail_groups + 2u, ubatch_groups + 2u));
+    return std::min(n_groups_per_stream, std::max(req_groups, min_groups));
+}
+
 } // namespace
 
 llama_kv_cache_kvarn_context::llama_kv_cache_kvarn_context(
@@ -713,6 +739,7 @@ bool llama_kv_cache_kvarn_context::apply() {
     if (!base()->apply()) {
         return false;
     }
+    cache->begin_tier_batch();
 
     return !update_lctx || cache->apply_pending_stream_copies(update_lctx);
 }
@@ -1359,7 +1386,8 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         uint32_t tail_tokens,
         ggml_type tail_type_requested,
         uint32_t tail_tokens_requested,
-        uint32_t tail_rollback_tokens) :
+        uint32_t tail_rollback_tokens,
+        uint32_t kv_resident_tokens) :
     model(model),
     hparams(hparams),
     params(params),
@@ -1386,6 +1414,12 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
     exact_tail_tokens_requested(tail_tokens_requested),
     exact_tail_type_requested(tail_type_requested),
     exact_tail_type(tail_type_requested),
+    kv_resident_tokens_requested(kv_resident_tokens),
+    kv_resident_groups(kvarn_tier_resident_groups(
+        kv_resident_tokens, offload, swa, n_stream, n_groups_per_stream, tail_groups, n_ubatch)),
+    kv_resident_tokens_effective(
+        kv_resident_groups < n_groups_per_stream ? kv_resident_groups * KVAR_N_GROUP : 0u),
+    kv_tiered(kv_resident_groups < n_groups_per_stream),
     metadata(std::make_unique<llama_kv_cache>(
         model, model.no_alloc(),
         hparams,
@@ -1429,8 +1463,13 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
     // Dynamic staging keeps the F16/compressed mix stable across physical ubatch
     // splits. Log the configured stage depth and its memory cost at cache
     // creation so regressions in the propagation are visible at startup.
-    LLAMA_LOG_INFO("KVarN cache: stage_groups=%u tail_groups=%u n_batch=%u n_ubatch=%u%s\n",
-            stage_groups, tail_groups, n_batch, n_ubatch, swa ? " (SWA ring)" : "");
+    LLAMA_LOG_INFO("KVarN cache: stage_groups=%u tail_groups=%u n_batch=%u n_ubatch=%u%s%s\n",
+            stage_groups, tail_groups, n_batch, n_ubatch, swa ? " (SWA ring)" : "",
+            kv_tiered ? " (tiered)" : "");
+    if (kv_tiered) {
+        LLAMA_LOG_INFO("KVarN tiering: resident_tokens=%u resident_groups=%u total_groups=%u (exact_tail=%u pinned on device)\n",
+                kv_resident_tokens_effective, kv_resident_groups, n_groups_per_stream, exact_tail_tokens);
+    }
 
     struct buft_comparator {
         bool operator()(ggml_backend_buffer_type_t lhs, ggml_backend_buffer_type_t rhs) const {
@@ -1447,7 +1486,7 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         }
 
         ggml_init_params ctx_params = {
-            /*.mem_size   =*/ size_t((6u + 4u * n_stream) * hparams.n_layer_kv() * ggml_tensor_overhead()),
+            /*.mem_size   =*/ size_t((7u + 4u * n_stream) * hparams.n_layer_kv() * ggml_tensor_overhead()),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
@@ -1461,7 +1500,8 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         return result;
     };
 
-    const int64_t n_record_groups = int64_t(n_groups_per_stream) * n_stream;
+    const uint32_t dev_groups_per_stream = kv_tiered ? kv_resident_groups : n_groups_per_stream;
+    const int64_t n_record_groups = int64_t(dev_groups_per_stream) * n_stream;
     // Stage depth is a cache property derived from position semantics. Non-SWA
     // caches cover the logical scheduler batch plus one physical ubatch; SWA
     // keeps only the live tail while older visible tiles use the record ring.
@@ -1529,11 +1569,60 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         auto * v_stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, v_record_dim, n_head_v_sliced, n_stage_tokens);
         ggml_tensor * k_tail = nullptr;
         ggml_tensor * v_tail = nullptr;
+        ggml_tensor * host_k_records = nullptr;
+        ggml_tensor * host_v_records = nullptr;
+        ggml_tensor * tier_meta = nullptr;
 
         ggml_format_name(k_records, "cache_kvarn_k_records_l%d", il);
         ggml_format_name(v_records, "cache_kvarn_v_records_l%d", il);
         ggml_format_name(k_stage, "cache_kvarn_k_stage_l%d", il);
         ggml_format_name(v_stage, "cache_kvarn_v_stage_l%d", il);
+
+        if (kv_tiered) {
+            const int64_t meta_len = int64_t(8) + int64_t(n_groups_per_stream) + int64_t(4) * int64_t(kv_resident_groups);
+            tier_meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, meta_len);
+            ggml_format_name(tier_meta, "cache_kvarn_tier_meta_l%d", il);
+
+            ggml_init_params hparams_ctx = {
+                /*.mem_size   =*/ size_t(2u * ggml_tensor_overhead()),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr hctx(ggml_init(hparams_ctx));
+            if (!hctx) {
+                throw std::runtime_error("failed to create host ggml context for tiered KVarN cache");
+            }
+            host_k_records = ggml_new_tensor_3d(hctx.get(), GGML_TYPE_I8, k_record_size, n_head_k_sliced, n_groups_per_stream);
+            host_v_records = ggml_new_tensor_3d(hctx.get(), GGML_TYPE_I8, v_record_size, n_head_v_sliced, n_groups_per_stream);
+            ggml_format_name(host_k_records, "cache_kvarn_host_k_records_l%d", il);
+            ggml_format_name(host_v_records, "cache_kvarn_host_v_records_l%d", il);
+
+            ggml_backend_buffer_type_t host_buft = offload && dev
+                ? ggml_backend_dev_host_buffer_type(dev)
+                : ggml_backend_cpu_buffer_type();
+            if (!host_buft) {
+                host_buft = ggml_backend_cpu_buffer_type();
+            }
+            ggml_backend_buffer_ptr hbuf;
+            if (model.no_alloc()) {
+                hbuf.reset(ggml_backend_buft_alloc_buffer(host_buft, 0));
+                if (hbuf) {
+                    host_k_records->buffer = hbuf.get();
+                    host_v_records->buffer = hbuf.get();
+                }
+            } else {
+                hbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hctx.get(), host_buft));
+                if (!hbuf && host_buft != ggml_backend_cpu_buffer_type()) {
+                    host_buft = ggml_backend_cpu_buffer_type();
+                    hbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hctx.get(), host_buft));
+                }
+            }
+            if (!hbuf) {
+                throw std::runtime_error("failed to allocate host buffer for tiered KVarN cache");
+            }
+            ggml_backend_buffer_clear(hbuf.get(), 0);
+            tier_host_ctxs_bufs.emplace_back(std::move(hctx), std::move(hbuf));
+        }
 
         std::vector<ggml_tensor *> k_records_stream;
         std::vector<ggml_tensor *> v_records_stream;
@@ -1547,14 +1636,14 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto * k_records_view = ggml_view_3d(
                     ctx, k_records,
-                    k_record_size, n_head_k_sliced, n_groups_per_stream,
+                    k_record_size, n_head_k_sliced, dev_groups_per_stream,
                     k_records->nb[1], k_records->nb[2],
-                    size_t(s) * n_groups_per_stream * k_records->nb[2]);
+                    size_t(s) * dev_groups_per_stream * k_records->nb[2]);
             auto * v_records_view = ggml_view_3d(
                     ctx, v_records,
-                    v_record_size, n_head_v_sliced, n_groups_per_stream,
+                    v_record_size, n_head_v_sliced, dev_groups_per_stream,
                     v_records->nb[1], v_records->nb[2],
-                    size_t(s) * n_groups_per_stream * v_records->nb[2]);
+                    size_t(s) * dev_groups_per_stream * v_records->nb[2]);
             auto * k_stage_view = ggml_view_3d(
                     ctx, k_stage,
                     k_record_dim, n_head_k_sliced, KVAR_N_GROUP * stage_groups,
@@ -1577,8 +1666,7 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
             v_stage_stream.push_back(v_stage_view);
         }
 
-        map_layer_ids[il] = layers.size();
-        layers.push_back({
+        layer l {
             il,
             n_head_kv,
             head_dim_k,
@@ -1596,11 +1684,23 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
             v_stage,
             k_tail,
             v_tail,
+            host_k_records,
+            host_v_records,
+            tier_meta,
             std::move(k_records_stream),
             std::move(v_records_stream),
             std::move(k_stage_stream),
             std::move(v_stage_stream),
-        });
+            {},
+        };
+        if (kv_tiered) {
+            l.tier_state.n_groups_total = n_groups_per_stream;
+            l.tier_state.n_resident_slots = kv_resident_groups;
+            reset_tier_layer_state(l);
+        }
+
+        map_layer_ids[il] = layers.size();
+        layers.push_back(std::move(l));
 
         raw_bytes += size_t(kv_size) * n_stream * n_head_kv * (head_dim_k + head_dim_v) * sizeof(ggml_fp16_t);
     }
@@ -1852,6 +1952,68 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         metadata->set_tail_routes({});
     }
 
+    if (kv_tiered && !model.no_alloc()) {
+        // Pinned exact-tail & stage invariant: stage and exact-tail buffers
+        // always stay on the layer's device owner, while host_k_records /
+        // host_v_records live on host memory.
+        for (const auto & layer : layers) {
+            ggml_backend_dev_t dev = offload ? const_cast<ggml_backend_dev_t>(model.dev_layer(layer.il)) : nullptr;
+            const bool is_device = dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+            if (is_device) {
+                if (ggml_backend_buffer_is_host(layer.k_stage->buffer) ||
+                        ggml_backend_buffer_is_host(layer.v_stage->buffer)) {
+                    throw std::runtime_error(format(
+                            "tiered KVarN layer %u stage must remain pinned on device", layer.il));
+                }
+                if ((layer.k_tail && ggml_backend_buffer_is_host(layer.k_tail->buffer)) ||
+                        (layer.v_tail && ggml_backend_buffer_is_host(layer.v_tail->buffer))) {
+                    throw std::runtime_error(format(
+                            "tiered KVarN layer %u exact tail must remain pinned on device", layer.il));
+                }
+            }
+            if (!layer.host_k_records || !layer.host_v_records ||
+                    !ggml_backend_buffer_is_host(layer.host_k_records->buffer) ||
+                    !ggml_backend_buffer_is_host(layer.host_v_records->buffer)) {
+                throw std::runtime_error(format(
+                        "tiered KVarN layer %u host record backing must reside in host memory", layer.il));
+            }
+        }
+        sync_tier_meta_to_device();
+    }
+
+    size_t device_record_bytes = 0;
+    size_t host_record_bytes = 0;
+    size_t exact_tail_bytes = 0;
+    for (const auto & layer : layers) {
+        if (layer.k_records) {
+            device_record_bytes += ggml_nbytes(layer.k_records);
+        }
+        if (layer.v_records) {
+            device_record_bytes += ggml_nbytes(layer.v_records);
+        }
+        if (layer.host_k_records) {
+            host_record_bytes += ggml_nbytes(layer.host_k_records);
+        }
+        if (layer.host_v_records) {
+            host_record_bytes += ggml_nbytes(layer.host_v_records);
+        }
+        if (layer.k_tail) {
+            exact_tail_bytes += ggml_nbytes(layer.k_tail);
+        }
+        if (layer.v_tail) {
+            exact_tail_bytes += ggml_nbytes(layer.v_tail);
+        }
+    }
+    LLAMA_LOG_INFO("KVarN cache resolved: path=%s resident_slots=%u resident_tokens=%u total_groups=%u "
+            "device_record_bytes=%.2f MiB host_record_bytes=%.2f MiB exact_tail_bytes=%.2f MiB\n",
+            kv_tiered ? "tiered-records" : "resident-records",
+            kv_tiered ? kv_resident_groups : n_groups_per_stream,
+            kv_tiered ? kv_resident_tokens_effective : kv_size,
+            n_groups_per_stream,
+            device_record_bytes / 1024.0 / 1024.0,
+            host_record_bytes / 1024.0 / 1024.0,
+            exact_tail_bytes / 1024.0 / 1024.0);
+
     LLAMA_LOG_INFO("%s: type = %s, layers = %zu, groups/stream = %u, streams = %u, KVarN = %.2f MiB, equivalent F16 = %.2f MiB\n",
             __func__, llama_kvarn_type_name(this->params.type), layers.size(), n_groups_per_stream, n_stream,
             total_bytes / 1024.0 / 1024.0, raw_bytes / 1024.0 / 1024.0);
@@ -1942,8 +2104,17 @@ llama_memory_i::seq_rm_capability llama_kv_cache_kvarn::get_seq_rm_capability() 
 void llama_kv_cache_kvarn::clear(bool data) {
     pending_stream_copies = {};
     metadata->clear(false);
+    if (kv_tiered) {
+        for (auto & layer : layers) {
+            reset_tier_layer_state(layer);
+        }
+        sync_tier_meta_to_device();
+    }
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        for (auto & [_, buf] : tier_host_ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
@@ -2033,7 +2204,23 @@ bool llama_kv_cache_kvarn::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p
                        int(metadata->can_seq_rm(seq_id, p0, p1)));
         return false;
     }
-    return metadata->seq_rm(seq_id, p0, p1);
+    const bool removed = metadata->seq_rm(seq_id, p0, p1);
+    if (removed && kv_tiered && (seq_id < 0 || (p0 <= 0 && p1 < 0))) {
+        bool any_remaining = false;
+        for (uint32_t id = 0; id < n_seq_max; ++id) {
+            if (metadata->seq_pos_max(id) >= 0) {
+                any_remaining = true;
+                break;
+            }
+        }
+        if (!any_remaining) {
+            for (auto & layer : layers) {
+                reset_tier_layer_state(layer);
+            }
+            sync_tier_meta_to_device();
+        }
+    }
+    return removed;
 }
 
 bool llama_kv_cache_kvarn::seq_rm_cell(llama_seq_id seq_id, uint32_t cell_idx) {
@@ -2114,6 +2301,12 @@ llama_pos llama_kv_cache_kvarn::seq_pos_max(llama_seq_id seq_id) const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_kvarn::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> result;
     for (const auto & [ctx, buf] : ctxs_bufs) {
+        auto * buft = ggml_backend_buffer_get_type(buf.get());
+        result[buft] += model.no_alloc()
+            ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft)
+            : ggml_backend_buffer_get_size(buf.get());
+    }
+    for (const auto & [ctx, buf] : tier_host_ctxs_bufs) {
         auto * buft = ggml_backend_buffer_get_type(buf.get());
         result[buft] += model.no_alloc()
             ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft)
@@ -2489,6 +2682,10 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
         io.write(&group, sizeof(group));
     }
 
+    if (kv_tiered && state_kind != KVAR_N_STATE_STAGE_ONLY_PARTIAL) {
+        const_cast<llama_kv_cache_kvarn *>(this)->flush_dirty_records_to_host();
+    }
+
     uint64_t exact_payload_bytes = 0;
     uint64_t selective_stage_bytes = 0;
     size_t exact_tensor_ops = 0;
@@ -2497,23 +2694,26 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
         for (const uint32_t stream : saved_streams) {
             io.write(&stream, sizeof(stream));
 
+            ggml_tensor * k_rec_tensor = kv_tiered ? layer.host_k_records : layer.k_records_stream[stream];
+            ggml_tensor * v_rec_tensor = kv_tiered ? layer.host_v_records : layer.v_records_stream[stream];
+
             if (state_kind == KVAR_N_STATE_RECORDS_FULL ||
                     state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) {
-                const size_t k_records_used = n_groups_used * layer.k_records_stream[stream]->nb[2];
-                const size_t v_records_used = n_groups_used * layer.v_records_stream[stream]->nb[2];
-                write_kvarn_tensor_slice(io, layer.k_records_stream[stream], 0, k_records_used);
-                write_kvarn_tensor_slice(io, layer.v_records_stream[stream], 0, v_records_used);
+                const size_t k_records_used = n_groups_used * k_rec_tensor->nb[2];
+                const size_t v_records_used = n_groups_used * v_rec_tensor->nb[2];
+                write_kvarn_tensor_slice(io, k_rec_tensor, 0, k_records_used);
+                write_kvarn_tensor_slice(io, v_rec_tensor, 0, v_records_used);
             }
             if (state_kind == KVAR_N_STATE_RECORDS_SELECTIVE) {
                 for (const uint32_t group : selective_record_groups) {
                     write_kvarn_tensor_slice(
-                            io, layer.k_records_stream[stream],
-                            size_t(group)*layer.k_records_stream[stream]->nb[2],
-                            layer.k_records_stream[stream]->nb[2]);
+                            io, k_rec_tensor,
+                            size_t(group)*k_rec_tensor->nb[2],
+                            k_rec_tensor->nb[2]);
                     write_kvarn_tensor_slice(
-                            io, layer.v_records_stream[stream],
-                            size_t(group)*layer.v_records_stream[stream]->nb[2],
-                            layer.v_records_stream[stream]->nb[2]);
+                            io, v_rec_tensor,
+                            size_t(group)*v_rec_tensor->nb[2],
+                            v_rec_tensor->nb[2]);
                 }
             }
             if (state_kind == KVAR_N_STATE_STAGE_ONLY_PARTIAL ||
@@ -2605,6 +2805,38 @@ bool llama_kv_cache_kvarn_context::native_attention_uses_original_v(int32_t il) 
 
 uint32_t llama_kv_cache_kvarn_context::native_rotated_max_query_tokens(int32_t il) const {
     return shared_graph_layers.empty() ? cache->native_rotated_max_query_tokens(il) : 0;
+}
+
+bool llama_kv_cache_kvarn_context::is_kv_tiered() const {
+    return cache->is_kv_tiered();
+}
+
+bool llama_kv_cache_kvarn_context::is_kv_tiered(int32_t il) const {
+    return shared_graph_layers.empty() && cache->is_kv_tiered(il);
+}
+
+uint32_t llama_kv_cache_kvarn_context::get_kv_resident_tokens() const {
+    return cache->get_kv_resident_tokens();
+}
+
+uint32_t llama_kv_cache_kvarn_context::get_kv_resident_groups() const {
+    return cache->get_kv_resident_groups();
+}
+
+bool llama_kv_cache_kvarn_context::is_exact_tail_pinned() const {
+    return cache->is_exact_tail_pinned();
+}
+
+ggml_tensor * llama_kv_cache_kvarn_context::get_host_k_records(int32_t il) const {
+    return shared_graph_layers.empty() ? cache->get_host_k_records(il) : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_kvarn_context::get_host_v_records(int32_t il) const {
+    return shared_graph_layers.empty() ? cache->get_host_v_records(il) : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_kvarn_context::get_tier_meta(int32_t il) const {
+    return shared_graph_layers.empty() ? cache->get_tier_meta(il) : nullptr;
 }
 
 void llama_kv_cache_kvarn::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -2933,25 +3165,27 @@ void llama_kv_cache_kvarn::state_read_sinfo(
             }
 
             const uint32_t stream_dst = seq_id == -1 ? stream : seq_stream;
+            ggml_tensor * k_rec_tensor = kv_tiered ? layer.host_k_records : layer.k_records_stream[stream_dst];
+            ggml_tensor * v_rec_tensor = kv_tiered ? layer.host_v_records : layer.v_records_stream[stream_dst];
 
-            const size_t k_records_used = n_groups_used * layer.k_records_stream[stream_dst]->nb[2];
-            const size_t v_records_used = n_groups_used * layer.v_records_stream[stream_dst]->nb[2];
-            const size_t k_records_total = n_groups_per_stream * layer.k_records_stream[stream_dst]->nb[2];
-            const size_t v_records_total = n_groups_per_stream * layer.v_records_stream[stream_dst]->nb[2];
+            const size_t k_records_used = n_groups_used * k_rec_tensor->nb[2];
+            const size_t v_records_used = n_groups_used * v_rec_tensor->nb[2];
+            const size_t k_records_total = n_groups_per_stream * k_rec_tensor->nb[2];
+            const size_t v_records_total = n_groups_per_stream * v_rec_tensor->nb[2];
 
             if (state_kind == KVAR_N_STATE_RECORDS_FULL ||
                     state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) {
                 if (swa) {
-                    read_kvarn_swa_records(io, layer.k_records_stream[stream_dst],
+                    read_kvarn_swa_records(io, k_rec_tensor,
                             n_groups_used, n_groups_per_stream, saved_pos_max, on_device);
-                    read_kvarn_swa_records(io, layer.v_records_stream[stream_dst],
+                    read_kvarn_swa_records(io, v_rec_tensor,
                             n_groups_used, n_groups_per_stream, saved_pos_max, on_device);
                 } else {
-                    read_kvarn_tensor_slice(io, layer.k_records_stream[stream_dst], 0, k_records_used);
-                    zero_kvarn_tensor_range(io, layer.k_records_stream[stream_dst], k_records_used, k_records_total - k_records_used);
+                    read_kvarn_tensor_slice(io, k_rec_tensor, 0, k_records_used);
+                    zero_kvarn_tensor_range(io, k_rec_tensor, k_records_used, k_records_total - k_records_used);
 
-                    read_kvarn_tensor_slice(io, layer.v_records_stream[stream_dst], 0, v_records_used);
-                    zero_kvarn_tensor_range(io, layer.v_records_stream[stream_dst], v_records_used, v_records_total - v_records_used);
+                    read_kvarn_tensor_slice(io, v_rec_tensor, 0, v_records_used);
+                    zero_kvarn_tensor_range(io, v_rec_tensor, v_records_used, v_records_total - v_records_used);
                 }
             }
 
@@ -2959,13 +3193,13 @@ void llama_kv_cache_kvarn::state_read_sinfo(
                 for (const uint32_t source_group : selective_record_groups) {
                     const uint32_t destination_group = selective_record_destinations.at(source_group);
                     read_kvarn_tensor_slice(
-                            io, layer.k_records_stream[stream_dst],
-                            size_t(destination_group)*layer.k_records_stream[stream_dst]->nb[2],
-                            layer.k_records_stream[stream_dst]->nb[2]);
+                            io, k_rec_tensor,
+                            size_t(destination_group)*k_rec_tensor->nb[2],
+                            k_rec_tensor->nb[2]);
                     read_kvarn_tensor_slice(
-                            io, layer.v_records_stream[stream_dst],
-                            size_t(destination_group)*layer.v_records_stream[stream_dst]->nb[2],
-                            layer.v_records_stream[stream_dst]->nb[2]);
+                            io, v_rec_tensor,
+                            size_t(destination_group)*v_rec_tensor->nb[2],
+                            v_rec_tensor->nb[2]);
                 }
             }
 
@@ -3035,11 +3269,48 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     const size_t exact_destination_runs = kvarn_exact_tail_destination_runs(exact_destinations);
     const char * log_function = __func__;
     const uint32_t n_selective_stage_cells = uint32_t(selective_stage_cells.size());
+    std::vector<uint32_t> restored_selective_groups;
+    if (kv_tiered && state_kind == KVAR_N_STATE_RECORDS_SELECTIVE) {
+        restored_selective_groups.reserve(selective_record_groups.size());
+        for (const uint32_t source_group : selective_record_groups) {
+            restored_selective_groups.push_back(selective_record_destinations.at(source_group));
+        }
+    }
     io.on_commit([this, prepared_owner, state_kind, version, n_exact_payloads,
                   n_selective_stage_cells, selective_stage_bytes,
+                  n_groups_used, restored_selective_groups = std::move(restored_selective_groups),
                   log_function,
                   exact_payload_bytes, exact_destination_runs, exact_tensor_ops, on_device]() mutable {
         metadata->swap_logical_state_from(**prepared_owner);
+        if (kv_tiered) {
+            if (state_kind == KVAR_N_STATE_RECORDS_FULL ||
+                    state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) {
+                const uint32_t n_valid = std::min(n_groups_used, n_groups_per_stream);
+                for (auto & layer : layers) {
+                    reset_tier_layer_state(layer);
+                    for (uint32_t g = 0; g < n_valid; ++g) {
+                        layer.tier_state.group_valid_host[g] = 1;
+                    }
+                }
+                sync_tier_meta_to_device();
+            } else if (state_kind == KVAR_N_STATE_RECORDS_SELECTIVE) {
+                for (auto & layer : layers) {
+                    for (const uint32_t dest_group : restored_selective_groups) {
+                        if (dest_group < layer.tier_state.n_groups_total) {
+                            layer.tier_state.group_valid_host[dest_group] = 1;
+                            const int32_t slot = layer.tier_state.group_to_slot[dest_group];
+                            if (slot >= 0) {
+                                layer.tier_state.slot_to_group[slot] = -1;
+                                layer.tier_state.slot_ref[slot] = 0;
+                                layer.tier_state.slot_dirty[slot] = 0;
+                                layer.tier_state.group_to_slot[dest_group] = -1;
+                            }
+                        }
+                    }
+                }
+                sync_tier_meta_to_device();
+            }
+        }
         LLAMA_LOG_DEBUG(
                 "%s: KVarN state restore: kind=%s version=%u stage_rows=%u stage_bytes=%llu "
                 "payloads=%u tail_bytes=%llu runs=%zu tensor_ops=%zu device=%s\n",
@@ -3206,6 +3477,14 @@ ggml_tensor * llama_kv_cache_kvarn::store(
     result->op_params[5] = (int32_t) slices; // KVarN head-wide Hadamard slice count
     result->op_params[8] = int32_t(tail_groups);
     result->op_params[9] = 1; // commit every completed record before it leaves the live workspace
+    if (kv_tiered && layer.tier_meta) {
+        ggml_tensor * host_recs = value ? layer.host_v_records : layer.host_k_records;
+        const uint64_t host_addr = (host_recs && host_recs->data) ? uint64_t(uintptr_t(host_recs->data)) : 0ull;
+        result->src[4] = layer.tier_meta;
+        std::memcpy(&result->op_params[10], &host_addr, sizeof(host_addr));
+        result->op_params[12] = int32_t(n_groups_per_stream);
+        result->op_params[13] = int32_t(layer.tier_state.batch_gen & 0x7fffffffu);
+    }
     return result;
 }
 
@@ -3237,6 +3516,13 @@ ggml_tensor * llama_kv_cache_kvarn::view(
     result->op_params[8] = int32_t(tail_groups);
     result->op_params[9] = 1;
     result->op_params[10] = !swa && mat_idxs ? 1 : 0;
+    if (kv_tiered && layer.tier_meta) {
+        ggml_tensor * host_recs = value ? layer.host_v_records : layer.host_k_records;
+        const uint64_t host_addr = (host_recs && host_recs->data) ? uint64_t(uintptr_t(host_recs->data)) : 0ull;
+        result->src[4] = layer.tier_meta;
+        std::memcpy(&result->op_params[12], &host_addr, sizeof(host_addr));
+        result->op_params[14] = int32_t(n_groups_per_stream);
+    }
     const uint32_t slices = value ? layer.v_slices : layer.k_slices;
     if (slices > 1) {
         result = ggml_reshape_4d(
@@ -3285,6 +3571,13 @@ ggml_tensor * llama_kv_cache_kvarn::materialize(
     result->op_params[8] = int32_t(tail_groups);
     result->op_params[9] = 1;
     result->op_params[10] = !swa && mat_idxs && read_indirect ? 1 : 0;
+    if (kv_tiered && layer.tier_meta) {
+        ggml_tensor * host_recs = value ? layer.host_v_records : layer.host_k_records;
+        const uint64_t host_addr = (host_recs && host_recs->data) ? uint64_t(uintptr_t(host_recs->data)) : 0ull;
+        result->src[4] = layer.tier_meta;
+        std::memcpy(&result->op_params[12], &host_addr, sizeof(host_addr));
+        result->op_params[14] = int32_t(n_groups_per_stream);
+    }
     const uint32_t slices = value ? layer.v_slices : layer.k_slices;
     if (slices > 1) {
         result = ggml_reshape_4d(
@@ -3296,4 +3589,379 @@ ggml_tensor * llama_kv_cache_kvarn::materialize(
                 stream_count);
     }
     return result;
+}
+
+bool llama_kv_cache_kvarn::is_kv_tiered(int32_t il) const {
+    return kv_tiered && map_layer_ids.count(il) > 0;
+}
+
+uint32_t llama_kv_cache_kvarn::get_kv_record_group_size() const {
+    return KVAR_N_GROUP;
+}
+
+ggml_tensor * llama_kv_cache_kvarn::get_host_k_records(int32_t il) const {
+    return kv_tiered ? layer_for(il).host_k_records : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_kvarn::get_host_v_records(int32_t il) const {
+    return kv_tiered ? layer_for(il).host_v_records : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_kvarn::get_resident_k_records(int32_t il) const {
+    return layer_for(il).k_records;
+}
+
+ggml_tensor * llama_kv_cache_kvarn::get_resident_v_records(int32_t il) const {
+    return layer_for(il).v_records;
+}
+
+ggml_tensor * llama_kv_cache_kvarn::get_tier_meta(int32_t il) const {
+    return kv_tiered ? layer_for(il).tier_meta : nullptr;
+}
+
+llama_kv_cache_kvarn::layer & llama_kv_cache_kvarn::layer_mut(int32_t il) {
+    return layers.at(map_layer_ids.at(il));
+}
+
+void llama_kv_cache_kvarn::reset_tier_layer_state(layer & l) const {
+    auto & ts = l.tier_state;
+    ts.clock_hand = 0;
+    ts.batch_gen = 1;
+    ts.hits = 0;
+    ts.misses = 0;
+    ts.evictions = 0;
+    ts.writebacks = 0;
+    ts.group_to_slot.assign(ts.n_groups_total, -1);
+    ts.slot_to_group.assign(ts.n_resident_slots, -1);
+    ts.slot_ref.assign(ts.n_resident_slots, 0);
+    ts.slot_dirty.assign(ts.n_resident_slots, 0);
+    ts.slot_last_gen.assign(ts.n_resident_slots, 0);
+    ts.group_valid_host.assign(ts.n_groups_total, 0);
+}
+
+void llama_kv_cache_kvarn::flush_tier_slot_to_host(const layer & l, uint32_t slot) const {
+    auto & ts = l.tier_state;
+    if (!kv_tiered || model.no_alloc() || slot >= ts.n_resident_slots || !ts.slot_dirty[slot]) {
+        return;
+    }
+    const int32_t group = ts.slot_to_group[slot];
+    if (group < 0 || uint32_t(group) >= ts.n_groups_total) {
+        ts.slot_dirty[slot] = 0;
+        return;
+    }
+    const size_t k_bytes = l.k_records->nb[2];
+    const size_t v_bytes = l.v_records->nb[2];
+    uint8_t * k_host_dst = static_cast<uint8_t *>(l.host_k_records->data) + size_t(group) * k_bytes;
+    uint8_t * v_host_dst = static_cast<uint8_t *>(l.host_v_records->data) + size_t(group) * v_bytes;
+    ggml_backend_tensor_get(l.k_records, k_host_dst, size_t(slot) * k_bytes, k_bytes);
+    ggml_backend_tensor_get(l.v_records, v_host_dst, size_t(slot) * v_bytes, v_bytes);
+    ts.slot_dirty[slot] = 0;
+    ts.group_valid_host[group] = 1;
+    ts.writebacks++;
+}
+
+void llama_kv_cache_kvarn::upload_tier_group_to_slot(const layer & l, uint32_t group, uint32_t slot) const {
+    const auto & ts = l.tier_state;
+    if (!kv_tiered || model.no_alloc() || group >= ts.n_groups_total || slot >= ts.n_resident_slots) {
+        return;
+    }
+    if (!ts.group_valid_host[group]) {
+        return;
+    }
+    const size_t k_bytes = l.k_records->nb[2];
+    const size_t v_bytes = l.v_records->nb[2];
+    const uint8_t * k_host_src = static_cast<const uint8_t *>(l.host_k_records->data) + size_t(group) * k_bytes;
+    const uint8_t * v_host_src = static_cast<const uint8_t *>(l.host_v_records->data) + size_t(group) * v_bytes;
+    ggml_backend_tensor_set(l.k_records, k_host_src, size_t(slot) * k_bytes, k_bytes);
+    ggml_backend_tensor_set(l.v_records, v_host_src, size_t(slot) * v_bytes, v_bytes);
+}
+
+void llama_kv_cache_kvarn::sync_layer_tier_meta(const layer & l) const {
+    if (!kv_tiered || model.no_alloc() || !l.tier_meta || !l.tier_meta->buffer) {
+        return;
+    }
+    const auto & ts = l.tier_state;
+    const size_t total_ints = size_t(8) + size_t(ts.n_groups_total) + size_t(4) * size_t(ts.n_resident_slots);
+    std::vector<int32_t> buf(total_ints, 0);
+    buf[0] = int32_t(ts.n_resident_slots);
+    buf[1] = int32_t(ts.clock_hand);
+    buf[2] = int32_t(ts.n_groups_total);
+    buf[3] = int32_t(std::min<uint64_t>(ts.hits, uint64_t(INT32_MAX)));
+    buf[4] = int32_t(std::min<uint64_t>(ts.misses, uint64_t(INT32_MAX)));
+    buf[5] = int32_t(KVAR_N_GROUP);
+    buf[6] = 0; // abort_flag
+    buf[7] = int32_t(++tier_host_gen);
+
+    size_t off = 8;
+    for (uint32_t g = 0; g < ts.n_groups_total; ++g) {
+        buf[off + g] = ts.group_to_slot[g];
+    }
+    off += ts.n_groups_total;
+    for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+        buf[off + s] = ts.slot_to_group[s];
+    }
+    off += ts.n_resident_slots;
+    for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+        buf[off + s] = int32_t(ts.slot_ref[s]);
+    }
+    off += ts.n_resident_slots;
+    for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+        buf[off + s] = int32_t(ts.slot_last_gen[s] & 0x7fffffffu);
+    }
+    off += ts.n_resident_slots;
+    for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+        buf[off + s] = int32_t(ts.slot_dirty[s]);
+    }
+    ggml_backend_tensor_set(l.tier_meta, buf.data(), 0, buf.size() * sizeof(int32_t));
+}
+
+void llama_kv_cache_kvarn::begin_tier_batch(int32_t il) {
+    if (!kv_tiered) {
+        return;
+    }
+    if (il >= 0) {
+        layer_mut(il).tier_state.batch_gen++;
+        return;
+    }
+    for (auto & l : layers) {
+        l.tier_state.batch_gen++;
+    }
+}
+
+int32_t llama_kv_cache_kvarn::lookup_record_group_slot(int32_t il, uint32_t group) const {
+    if (!kv_tiered) {
+        return group < n_groups_per_stream ? int32_t(group) : -1;
+    }
+    const auto & ts = layer_for(il).tier_state;
+    if (group >= ts.n_groups_total) {
+        return -1;
+    }
+    return ts.group_to_slot[group];
+}
+
+int32_t llama_kv_cache_kvarn::resolve_record_group_slot(int32_t il, uint32_t group, bool for_write) {
+    if (!kv_tiered) {
+        GGML_ASSERT(group < n_groups_per_stream);
+        return int32_t(group);
+    }
+    auto & l = layer_mut(il);
+    auto & ts = l.tier_state;
+    GGML_ASSERT(group < ts.n_groups_total);
+
+    const int32_t existing = ts.group_to_slot[group];
+    if (existing >= 0) {
+        ts.slot_ref[existing] = 1;
+        ts.slot_last_gen[existing] = ts.batch_gen;
+        if (for_write) {
+            ts.slot_dirty[existing] = 1;
+        }
+        ts.hits++;
+        return existing;
+    }
+
+    ts.misses++;
+
+    int32_t chosen = -1;
+    for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+        if (ts.slot_to_group[s] < 0) {
+            chosen = int32_t(s);
+            break;
+        }
+    }
+
+    if (chosen < 0) {
+        // Two-pass CLOCK scan: pass 1 skips active batch_gen slots so one
+        // batch never evicts its own working set; pass 2 allows any non-ref slot.
+        for (int pass = 0; pass < 2 && chosen < 0; ++pass) {
+            for (uint32_t step = 0; step < ts.n_resident_slots * 2u; ++step) {
+                const uint32_t s = ts.clock_hand;
+                ts.clock_hand = (ts.clock_hand + 1u) % ts.n_resident_slots;
+                if (pass == 0 && ts.slot_last_gen[s] == ts.batch_gen) {
+                    continue;
+                }
+                if (ts.slot_ref[s] != 0) {
+                    ts.slot_ref[s] = 0;
+                    continue;
+                }
+                chosen = int32_t(s);
+                break;
+            }
+        }
+    }
+
+    if (chosen < 0) {
+        throw std::runtime_error(format(
+                "tiered KVarN layer %d exhausted all %u resident record slots in one batch",
+                il, ts.n_resident_slots));
+    }
+
+    const uint32_t slot = uint32_t(chosen);
+    const int32_t old_group = ts.slot_to_group[slot];
+    if (old_group >= 0) {
+        flush_tier_slot_to_host(l, slot);
+        ts.group_to_slot[old_group] = -1;
+        ts.evictions++;
+    }
+
+    ts.slot_to_group[slot] = int32_t(group);
+    ts.group_to_slot[group] = int32_t(slot);
+    ts.slot_ref[slot] = 1;
+    ts.slot_last_gen[slot] = ts.batch_gen;
+    if (ts.group_valid_host[group]) {
+        upload_tier_group_to_slot(l, group, slot);
+    }
+    ts.slot_dirty[slot] = for_write ? 1 : 0;
+    return int32_t(slot);
+}
+
+bool llama_kv_cache_kvarn::flush_dirty_records_to_host(int32_t il) {
+    if (!kv_tiered || model.no_alloc()) {
+        return true;
+    }
+    auto sync_layer_device = [&](const layer & l) {
+        if (l.tier_meta && l.tier_meta->buffer && !ggml_backend_buffer_is_host(l.tier_meta->buffer)) {
+            int32_t hdr = 0;
+            ggml_backend_tensor_get(l.tier_meta, &hdr, 0, sizeof(hdr));
+        }
+    };
+    if (il >= 0) {
+        const auto & l = layer_for(il);
+        sync_layer_device(l);
+        for (uint32_t s = 0; s < l.tier_state.n_resident_slots; ++s) {
+            if (l.tier_state.slot_dirty[s]) {
+                flush_tier_slot_to_host(l, s);
+            }
+        }
+        return true;
+    }
+    for (const auto & l : layers) {
+        sync_layer_device(l);
+        for (uint32_t s = 0; s < l.tier_state.n_resident_slots; ++s) {
+            if (l.tier_state.slot_dirty[s]) {
+                flush_tier_slot_to_host(l, s);
+            }
+        }
+    }
+    return true;
+}
+
+void llama_kv_cache_kvarn::sync_tier_meta_to_device(int32_t il) {
+    if (!kv_tiered || model.no_alloc()) {
+        return;
+    }
+    if (il >= 0) {
+        sync_layer_tier_meta(layer_for(il));
+        return;
+    }
+    for (const auto & l : layers) {
+        sync_layer_tier_meta(l);
+    }
+}
+
+bool llama_kv_cache_kvarn::read_record_group_bytes(
+        int32_t il, uint32_t stream, uint32_t group, bool value, void * dst, size_t size) const {
+    if (stream >= n_stream || group >= n_groups_per_stream || !dst) {
+        return false;
+    }
+    const auto & l = layer_for(il);
+    ggml_tensor * dev_tensor = value ? l.v_records_stream[stream] : l.k_records_stream[stream];
+    const size_t group_bytes = dev_tensor->nb[2];
+    if (size > group_bytes) {
+        return false;
+    }
+    if (!kv_tiered) {
+        if (model.no_alloc()) {
+            return false;
+        }
+        ggml_backend_tensor_get(dev_tensor, dst, size_t(group) * group_bytes, size);
+        return true;
+    }
+    const int32_t slot = l.tier_state.group_to_slot[group];
+    if (slot >= 0 && l.tier_state.slot_dirty[slot] && !model.no_alloc()) {
+        ggml_backend_tensor_get(dev_tensor, dst, size_t(slot) * group_bytes, size);
+        return true;
+    }
+    ggml_tensor * host_tensor = value ? l.host_v_records : l.host_k_records;
+    if (!host_tensor || !host_tensor->data) {
+        return false;
+    }
+    std::memcpy(dst, static_cast<const uint8_t *>(host_tensor->data) + size_t(group) * group_bytes, size);
+    return true;
+}
+
+bool llama_kv_cache_kvarn::write_record_group_bytes(
+        int32_t il, uint32_t stream, uint32_t group, bool value, const void * src, size_t size) {
+    if (stream >= n_stream || group >= n_groups_per_stream || !src) {
+        return false;
+    }
+    auto & l = layer_mut(il);
+    ggml_tensor * dev_tensor = value ? l.v_records_stream[stream] : l.k_records_stream[stream];
+    const size_t group_bytes = dev_tensor->nb[2];
+    if (size > group_bytes) {
+        return false;
+    }
+    if (!kv_tiered) {
+        if (model.no_alloc()) {
+            return false;
+        }
+        ggml_backend_tensor_set(dev_tensor, src, size_t(group) * group_bytes, size);
+        return true;
+    }
+    ggml_tensor * host_tensor = value ? l.host_v_records : l.host_k_records;
+    if (!host_tensor || !host_tensor->data) {
+        return false;
+    }
+    std::memcpy(static_cast<uint8_t *>(host_tensor->data) + size_t(group) * group_bytes, src, size);
+    l.tier_state.group_valid_host[group] = 1;
+    const int32_t slot = l.tier_state.group_to_slot[group];
+    if (slot >= 0 && !model.no_alloc()) {
+        ggml_backend_tensor_set(dev_tensor, src, size_t(slot) * group_bytes, size);
+        l.tier_state.slot_dirty[slot] = 0;
+    }
+    return true;
+}
+
+llama_kvarn_tier_stats llama_kv_cache_kvarn::get_tier_stats(int32_t il) const {
+    llama_kvarn_tier_stats stats;
+    if (!kv_tiered) {
+        return stats;
+    }
+    const auto accum = [&](const layer & l) {
+        const auto & ts = l.tier_state;
+        if (l.tier_meta && l.tier_meta->buffer && !model.no_alloc()) {
+            std::vector<int32_t> host_meta(8 + ts.n_groups_total + ts.n_resident_slots);
+            ggml_backend_tensor_get(l.tier_meta, host_meta.data(), 0, host_meta.size() * sizeof(int32_t));
+            stats.hits += uint64_t(std::max<int32_t>(0, host_meta[3]));
+            stats.misses += uint64_t(std::max<int32_t>(0, host_meta[4]));
+            const int32_t * s2g = host_meta.data() + 8 + ts.n_groups_total;
+            for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+                if (s2g[s] >= 0) {
+                    stats.resident_slots++;
+                }
+            }
+            stats.evictions += ts.evictions;
+            stats.writebacks += ts.writebacks;
+            return;
+        }
+        stats.hits += ts.hits;
+        stats.misses += ts.misses;
+        stats.evictions += ts.evictions;
+        stats.writebacks += ts.writebacks;
+        for (uint32_t s = 0; s < ts.n_resident_slots; ++s) {
+            if (ts.slot_to_group[s] >= 0) {
+                stats.resident_slots++;
+            }
+            if (ts.slot_dirty[s]) {
+                stats.dirty_slots++;
+            }
+        }
+    };
+    if (il >= 0) {
+        accum(layer_for(il));
+    } else {
+        for (const auto & l : layers) {
+            accum(l);
+        }
+    }
+    return stats;
 }

@@ -111,6 +111,9 @@ public:
     // Pooled-only trim + rolling k_raw staging ring (reclaims ~3.7 GiB @ 1M for qwen4exp)
     bool use_raw_ring() const { return raw_ring_size > 0 && !raw_layers.empty(); }
     uint32_t get_raw_ring_size() const { return raw_ring_size; }
+    void ensure_raw_ring_for_batch(uint32_t n_batch);
+    void raw_ring_state_get(std::vector<int32_t> & c2s, std::vector<int32_t> & s2c, uint32_t & head) const;
+    void raw_ring_state_set(const std::vector<int32_t> & c2s, const std::vector<int32_t> & s2c, uint32_t head);
     ggml_tensor * get_k_raw_storage(int32_t il) const;
     int32_t get_raw_slot(uint32_t gcell) const;
     int32_t get_raw_slot_or_zero(uint32_t gcell) const;
@@ -124,6 +127,7 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    void kpool_layout_set(const kpool_layout & lay);
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -172,7 +176,10 @@ private:
     uint32_t raw_ring_size    = 0;
     uint32_t raw_keep_per_seq = 0;
     uint32_t raw_ring_head    = 0;
+    ggml_type raw_type        = GGML_TYPE_F16;
+    uint32_t raw_idx_dim      = 0;
     llama_memory_bufs raw_bufs;
+    std::vector<ggml_backend_buffer_type_t> raw_layer_bufts;
     std::vector<ggml_tensor *> raw_layers;
     std::unordered_map<int32_t, int32_t> raw_layer_map;
     std::vector<int32_t> cell_to_raw_slot;
@@ -226,6 +233,8 @@ public:
     //
 
     bool next()  override;
+    bool rewind() override;
+    void set_layerwise(bool active) override;
     bool apply() override;
     void graph_compute_start() override;
     void graph_compute_finish(ggml_status status) override;
@@ -280,6 +289,12 @@ private:
 
     // unique_ptr because kpool_state is incomplete here.
     std::unique_ptr<kpool_state> kpool_st;
+
+    bool lw_active = false;
+    bool replay    = false;
+
+    struct kpool_hist;
+    std::unique_ptr<kpool_hist> kpool_h;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;

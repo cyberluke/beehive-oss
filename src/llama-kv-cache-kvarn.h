@@ -140,6 +140,14 @@ public:
     bool mixed_tail_native_preferred(int32_t il) const;
     bool native_attention_uses_original_v(int32_t il) const;
     uint32_t native_rotated_max_query_tokens(int32_t il) const;
+    bool is_kv_tiered() const;
+    bool is_kv_tiered(int32_t il) const;
+    uint32_t get_kv_resident_tokens() const;
+    uint32_t get_kv_resident_groups() const;
+    bool is_exact_tail_pinned() const;
+    ggml_tensor * get_host_k_records(int32_t il) const;
+    ggml_tensor * get_host_v_records(int32_t il) const;
+    ggml_tensor * get_tier_meta(int32_t il) const;
     bool uses_compact_read_indices() const;
     bool uses_materialization_indices() const;
 
@@ -213,6 +221,15 @@ private:
     mutable ggml_tensor * mat_idxs = nullptr; // SWA per-cell absolute positions for views/materialization
 };
 
+struct llama_kvarn_tier_stats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t writebacks = 0;
+    uint32_t resident_slots = 0;
+    uint32_t dirty_slots = 0;
+};
+
 class llama_kv_cache_kvarn : public llama_memory_i {
 public:
     llama_kv_cache_kvarn(
@@ -233,7 +250,8 @@ public:
             uint32_t tail_tokens = 0,
             ggml_type tail_type = GGML_TYPE_F16,
             uint32_t tail_tokens_requested = UINT32_MAX,
-            uint32_t tail_rollback_tokens = 0);
+            uint32_t tail_rollback_tokens = 0,
+            uint32_t kv_resident_tokens = 0);
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
@@ -322,6 +340,34 @@ public:
     uint32_t get_stage_groups() const { return stage_groups; }
     uint32_t get_tail_groups()  const { return tail_groups; }
 
+    // Tiered KVarN (--kv-resident) foundation hooks:
+    // Completed 128-token record groups are backed by pinned host buffers
+    // (host_k_records / host_v_records) and mapped into a bounded device
+    // resident slot pool (k_records / v_records). Stage and exact-tail buffers
+    // remain pinned on the layer device at all times.
+    bool is_kv_tiered() const { return kv_tiered; }
+    bool is_kv_tiered(int32_t il) const;
+    uint32_t get_kv_resident_tokens() const { return kv_resident_tokens_effective; }
+    uint32_t get_kv_resident_groups() const { return kv_resident_groups; }
+    uint32_t get_kv_record_group_size() const;
+    bool is_exact_tail_pinned() const { return true; }
+    ggml_tensor * get_host_k_records(int32_t il) const;
+    ggml_tensor * get_host_v_records(int32_t il) const;
+    ggml_tensor * get_resident_k_records(int32_t il) const;
+    ggml_tensor * get_resident_v_records(int32_t il) const;
+    ggml_tensor * get_tier_meta(int32_t il) const;
+
+    void begin_tier_batch(int32_t il = -1);
+    int32_t resolve_record_group_slot(int32_t il, uint32_t group, bool for_write = false);
+    int32_t lookup_record_group_slot(int32_t il, uint32_t group) const;
+    bool flush_dirty_records_to_host(int32_t il = -1);
+    void sync_tier_meta_to_device(int32_t il = -1);
+    bool read_record_group_bytes(
+            int32_t il, uint32_t stream, uint32_t group, bool value, void * dst, size_t size) const;
+    bool write_record_group_bytes(
+            int32_t il, uint32_t stream, uint32_t group, bool value, const void * src, size_t size);
+    llama_kvarn_tier_stats get_tier_stats(int32_t il = -1) const;
+
     ggml_tensor * store(
             ggml_context * ctx,
             ggml_tensor * current,
@@ -352,6 +398,23 @@ public:
             int32_t il, bool value, ggml_tensor * dependency = nullptr) const;
 
 private:
+    struct tier_layer_state {
+        uint32_t n_groups_total = 0;
+        uint32_t n_resident_slots = 0;
+        uint32_t clock_hand = 0;
+        uint64_t batch_gen = 1;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t evictions = 0;
+        uint64_t writebacks = 0;
+        std::vector<int32_t> group_to_slot;
+        std::vector<int32_t> slot_to_group;
+        std::vector<uint8_t> slot_ref;
+        std::vector<uint8_t> slot_dirty;
+        std::vector<uint64_t> slot_last_gen;
+        std::vector<uint8_t> group_valid_host;
+    };
+
     struct layer {
         uint32_t il;
         uint32_t n_head_kv;
@@ -370,13 +433,22 @@ private:
         ggml_tensor * v_stage;
         ggml_tensor * k_tail;
         ggml_tensor * v_tail;
+        ggml_tensor * host_k_records = nullptr;
+        ggml_tensor * host_v_records = nullptr;
+        ggml_tensor * tier_meta = nullptr;
         std::vector<ggml_tensor *> k_records_stream;
         std::vector<ggml_tensor *> v_records_stream;
         std::vector<ggml_tensor *> k_stage_stream;
         std::vector<ggml_tensor *> v_stage_stream;
+        mutable tier_layer_state tier_state;
     };
 
     const layer & layer_for(int32_t il) const;
+    layer & layer_mut(int32_t il);
+    void reset_tier_layer_state(layer & l) const;
+    void flush_tier_slot_to_host(const layer & l, uint32_t slot) const;
+    void upload_tier_group_to_slot(const layer & l, uint32_t group, uint32_t slot) const;
+    void sync_layer_tier_meta(const layer & l) const;
     std::unique_ptr<llama_kv_cache> make_metadata_cache() const;
     bool can_remove(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void copy_kvarn_stream(uint32_t stream_src, uint32_t stream_dst);
@@ -401,10 +473,16 @@ private:
     const uint32_t exact_tail_tokens_requested;
     const ggml_type exact_tail_type_requested;
     ggml_type exact_tail_type;
+    const uint32_t kv_resident_tokens_requested;
+    const uint32_t kv_resident_groups;
+    const uint32_t kv_resident_tokens_effective;
+    const bool kv_tiered;
+    mutable uint32_t tier_host_gen = 0;
 
     std::unique_ptr<llama_kv_cache> metadata;
     std::vector<layer> layers;
     std::unordered_map<int32_t, int32_t> map_layer_ids;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> tier_host_ctxs_bufs;
     llama_kv_cache::stream_copy_info pending_stream_copies;
 };

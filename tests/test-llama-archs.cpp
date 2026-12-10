@@ -208,6 +208,8 @@ static void usage(char ** argv) {
     LOG("      --test-hybrid-iswa-kvarn Run the Bee hybrid iSWA KVarN regression\n");
     LOG("      --test-qsa-exact-tail Run the QSA body/exact mask regression\n");
     LOG("      --test-qsa-kv-rows    Run the QSA compact kv_rows E2E parity regression\n");
+    LOG("      --test-kvarn-tier     Run tiered KVarN4 vs resident KVarN4 parity/eviction/tail/checkpoint test\n");
+    LOG("      --test-qsa-packed-verify Run the QSA tiered packed/verify/rollback oracle regression\n");
 #endif
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -1288,7 +1290,7 @@ static int test_mtp_request_reset(const size_t seed) {
         throw std::runtime_error("previous-request MTP carry contaminated the new prompt's draft cache");
     }
 
-    // Multi-slot (n_seq=2) + depth >= 2 (n_max=3) + bounded h_history rollback + copy_state
+    // Multi-slot (n_seq=2) + depth >= 2 (n_max=3) + bounded h_history rollback + copy_state (#33673)
     {
         llama_context_params tgt2_p = llama_context_default_params();
         tgt2_p.n_ctx = 32;
@@ -1711,6 +1713,9 @@ static int test_hybrid_iswa_kvarn(const size_t seed, const char * target_backend
     return 0;
 }
 
+static int test_qsa_packed_verify_oracle(const size_t seed);
+static int test_qsa_louver_fused_parity(const size_t seed);
+
 static int test_qsa_kv_rows_e2e(const size_t seed) {
     auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
@@ -1752,7 +1757,28 @@ static int test_qsa_kv_rows_e2e(const size_t seed) {
             throw std::runtime_error("failed to create QSA kv_rows E2E model");
         }
 
+        auto dev_supports_kvarn = [](ggml_backend_dev_t d) -> bool {
+            if (!d || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                return true;
+            }
+            ggml_init_params kp = { 8 * 1024 * 1024, nullptr, true };
+            ggml_context * kctx = ggml_init(kp);
+            ggml_tensor * src = ggml_new_tensor_3d(kctx, GGML_TYPE_F32, 128, 2, 16);
+            ggml_tensor * idx = ggml_new_tensor_1d(kctx, GGML_TYPE_I64, 16);
+            ggml_tensor * stg = ggml_new_tensor_3d(kctx, GGML_TYPE_F16, 128, 2, 256);
+            ggml_tensor * rec = ggml_new_tensor_3d(kctx, GGML_TYPE_I8, 8960, 2, 1);
+            ggml_tensor * op  = ggml_kvarn_store(kctx, src, idx, stg, rec, 4, 16, false, 2);
+            const bool ok = ggml_backend_dev_supports_op(d, op);
+            ggml_free(kctx);
+            return ok;
+        };
+        const bool has_kvarn = dev_supports_kvarn(dev);
+
         for (const auto & p : profiles) {
+            if (p.kvarn && !has_kvarn) {
+                std::fprintf(stderr, "QSA E2E [%s %-11s] SKIP (KVarN unsupported on backend)\n", dev_label, p.name);
+                continue;
+            }
             std::vector<float> ref_logits;
             for (bool disable_kv_rows : { true, false }) {
 #ifdef _WIN32
@@ -1809,6 +1835,1035 @@ static int test_qsa_kv_rows_e2e(const size_t seed) {
 #else
     unsetenv("LLAMA_KV_ROWS_DISABLE");
 #endif
+    const int rc_packed = test_qsa_packed_verify_oracle(seed);
+    if (rc_packed != 0) {
+        return rc_packed;
+    }
+    return test_qsa_louver_fused_parity(seed);
+}
+
+static int test_qsa_louver_fused_parity(const size_t seed) {
+    struct env_guard {
+        const char * name;
+        std::string  prev;
+        bool         had_prev = false;
+
+        env_guard(const char * n, const char * val) : name(n) {
+            if (const char * cur = std::getenv(n)) {
+                had_prev = true;
+                prev = cur;
+            }
+            set(val);
+        }
+        ~env_guard() {
+            set(had_prev ? prev.c_str() : nullptr);
+        }
+        void set(const char * val) const {
+#ifdef _WIN32
+            _putenv_s(name, val ? val : "");
+#else
+            if (val && val[0] != '\0') { setenv(name, val, 1); } else { unsetenv(name); }
+#endif
+        }
+    };
+
+    ggml_backend_dev_t cuda_dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                std::strncmp(ggml_backend_dev_name(d), "CUDA", 4) == 0) {
+            cuda_dev = d;
+            break;
+        }
+    }
+
+    if (cuda_dev != nullptr) {
+        ggml_backend_t cuda_backend = ggml_backend_dev_init(cuda_dev, nullptr);
+        ggml_backend_t cpu_backend  = ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr);
+        if (!cuda_backend || !cpu_backend) {
+            if (cuda_backend) { ggml_backend_free(cuda_backend); }
+            if (cpu_backend)  { ggml_backend_free(cpu_backend);  }
+            throw std::runtime_error("QSA Louver+Fused parity: failed to init backends");
+        }
+        ggml_backend_t backends[2] = { cuda_backend, cpu_backend };
+        ggml_backend_buffer_type_t bufts[2] = {
+            ggml_backend_dev_buffer_type(cuda_dev),
+            ggml_backend_cpu_buffer_type()
+        };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 4096, false, true);
+
+        struct op_case {
+            const char * name;
+            int64_t      n_batch;
+            int64_t      n_kv;
+            int64_t      n_top;
+            ggml_type    k_type;
+            bool         clustered;
+            bool         ties;
+            bool         short_vis;
+        };
+        const op_case cases[] = {
+            { "batch32_f16_4k",       32, 4096,  64, GGML_TYPE_F16,  true,  false, false },
+            { "batch64_f32_8k",       64, 8192, 256, GGML_TYPE_F32,  true,  false, false },
+            { "batch32_q8_4k",        32, 4096, 128, GGML_TYPE_Q8_0, true,  false, false },
+            { "batch32_shortvis_4k",  32, 4096,  64, GGML_TYPE_F16,  true,  false, true  },
+            { "batch16_ties_4k",      16, 4096, 128, GGML_TYPE_F16,  false, true,  false },
+        };
+
+        for (const auto & tc : cases) {
+            const int64_t n_embd = 128;
+            const int64_t n_head = 4;
+            std::mt19937 rng((uint32_t) (seed + (size_t) tc.n_batch * 13 + (size_t) tc.n_kv));
+            std::normal_distribution<float> nd(0.0f, 0.25f);
+
+            std::vector<float> h_q((size_t) tc.n_batch * n_head * n_embd);
+            std::vector<float> h_k_f32((size_t) tc.n_kv * n_embd);
+            std::vector<float> h_w((size_t) tc.n_batch * n_head);
+            std::vector<int32_t> h_vis_end((size_t) tc.n_batch);
+
+            for (float & v : h_q) { v = nd(rng); }
+            for (float & v : h_w) { v = 0.25f + 0.5f * std::abs(nd(rng)); }
+
+            if (tc.ties) {
+                std::vector<float> anchor(n_embd);
+                for (float & v : anchor) { v = nd(rng); }
+                for (int64_t kv = 0; kv < tc.n_kv; ++kv) {
+                    const int64_t group_mod = (kv / 64) % 4;
+                    if (group_mod == 0) {
+                        std::copy(anchor.begin(), anchor.end(), h_k_f32.begin() + (size_t) kv * n_embd);
+                    } else {
+                        for (int64_t d = 0; d < n_embd; ++d) {
+                            h_k_f32[(size_t) kv * n_embd + d] = anchor[d] * 0.1f + 0.05f * nd(rng);
+                        }
+                    }
+                }
+            } else if (tc.clustered) {
+                const int64_t n_clusters = 8;
+                std::vector<float> centroids((size_t) n_clusters * n_embd);
+                for (float & v : centroids) { v = nd(rng) * 3.0f; }
+                for (int64_t kv = 0; kv < tc.n_kv; ++kv) {
+                    const int64_t c = (kv / 64) % n_clusters;
+                    for (int64_t d = 0; d < n_embd; ++d) {
+                        h_k_f32[(size_t) kv * n_embd + d] = centroids[(size_t) c * n_embd + d] + 0.05f * nd(rng);
+                    }
+                }
+            } else {
+                for (float & v : h_k_f32) { v = nd(rng); }
+            }
+
+            for (int64_t b = 0; b < tc.n_batch; ++b) {
+                if (tc.short_vis && b < tc.n_batch / 2) {
+                    h_vis_end[b] = (int32_t) (12 + b); // < n_top (exercises tau == -INF fallback)
+                } else {
+                    h_vis_end[b] = (int32_t) (tc.n_kv - (tc.n_batch - 1 - b) * 7);
+                }
+                h_vis_end[b] = std::max<int32_t>(1, std::min<int32_t>((int32_t) tc.n_kv, h_vis_end[b]));
+            }
+
+            std::vector<ggml_fp16_t> h_m((size_t) tc.n_kv * tc.n_batch);
+            const ggml_fp16_t keep16 = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t drop16 = ggml_fp32_to_fp16(-INFINITY);
+            for (int64_t b = 0; b < tc.n_batch; ++b) {
+                for (int64_t kv = 0; kv < tc.n_kv; ++kv) {
+                    h_m[(size_t) b * tc.n_kv + kv] = (kv < h_vis_end[b]) ? keep16 : drop16;
+                }
+            }
+
+            auto run_indexer_mode = [&](bool louver_on, bool implicit_mask, bool fuse_topk,
+                    std::vector<int32_t> & out_topk, std::vector<float> * out_score) {
+                env_guard lg("BEEHIVE_INDEXER_LOUVER", louver_on ? "1" : "0");
+                ggml_backend_sched_reset(sched);
+
+                const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+                ggml_init_params gp = { ctx_size, nullptr, true };
+                ggml_context_ptr gctx(ggml_init(gp));
+
+                ggml_tensor * q = ggml_new_tensor_3d(gctx.get(), GGML_TYPE_F32, n_embd, n_head, tc.n_batch);
+                ggml_tensor * k = ggml_new_tensor_3d(gctx.get(), tc.k_type, n_embd, 1, tc.n_kv);
+                ggml_tensor * w = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, n_head, tc.n_batch);
+                ggml_set_input(q);
+                ggml_set_input(k);
+                ggml_set_input(w);
+
+                ggml_tensor * m_base = nullptr;
+                ggml_tensor * m = nullptr;
+                if (implicit_mask) {
+                    m_base = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F16, tc.n_kv + 4 * tc.n_batch);
+                    ggml_set_input(m_base);
+                    m = ggml_view_2d(gctx.get(), m_base, tc.n_kv, tc.n_batch, 8, 0);
+                } else {
+                    m = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F16, tc.n_kv, tc.n_batch);
+                    ggml_set_input(m);
+                }
+
+                ggml_tensor * score = ggml_lightning_indexer(gctx.get(), q, k, w, m);
+                ggml_lightning_indexer_set_top_k(score, (int32_t) tc.n_top);
+                if (implicit_mask) {
+                    score->op_params[1] = 1;
+                }
+                if (!fuse_topk) {
+                    // Marking score as output prevents indexer->top_k fusion so unfused path is tested.
+                    ggml_set_output(score);
+                }
+                ggml_tensor * topk = ggml_top_k(gctx.get(), score, tc.n_top);
+                ggml_set_output(topk);
+
+                ggml_cgraph * gf = ggml_new_graph(gctx.get());
+                ggml_build_forward_expand(gf, topk);
+
+                ggml_backend_sched_set_tensor_backend(sched, score, cuda_backend);
+                ggml_backend_sched_set_tensor_backend(sched, topk,  cuda_backend);
+
+                if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                    throw std::runtime_error("QSA Louver+Fused parity: sched_alloc_graph failed");
+                }
+
+                ggml_backend_tensor_set(q, h_q.data(), 0, h_q.size() * sizeof(float));
+                ggml_backend_tensor_set(w, h_w.data(), 0, h_w.size() * sizeof(float));
+
+                if (tc.k_type == GGML_TYPE_F32) {
+                    ggml_backend_tensor_set(k, h_k_f32.data(), 0, h_k_f32.size() * sizeof(float));
+                } else {
+                    std::vector<uint8_t> k_quant(ggml_nbytes(k));
+                    ggml_quantize_chunk(tc.k_type, h_k_f32.data(), k_quant.data(), 0, tc.n_kv, n_embd, nullptr);
+                    ggml_backend_tensor_set(k, k_quant.data(), 0, k_quant.size());
+                }
+
+                if (implicit_mask) {
+                    std::vector<uint8_t> m_imp(ggml_nbytes(m_base), 0);
+                    int32_t * rng_p = (int32_t *) m_imp.data();
+                    for (int64_t b = 0; b < tc.n_batch; ++b) {
+                        rng_p[b * 2 + 0] = 0;
+                        rng_p[b * 2 + 1] = h_vis_end[b];
+                    }
+                    ggml_backend_tensor_set(m_base, m_imp.data(), 0, m_imp.size());
+                } else {
+                    ggml_backend_tensor_set(m, h_m.data(), 0, h_m.size() * sizeof(ggml_fp16_t));
+                }
+
+                if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("QSA Louver+Fused parity: graph_compute failed");
+                }
+
+                out_topk.resize((size_t) tc.n_batch * tc.n_top);
+                ggml_backend_tensor_get(topk, out_topk.data(), 0, out_topk.size() * sizeof(int32_t));
+                if (out_score != nullptr) {
+                    out_score->resize((size_t) tc.n_batch * tc.n_kv);
+                    ggml_backend_tensor_get(score, out_score->data(), 0, out_score->size() * sizeof(float));
+                }
+            };
+
+            std::vector<int32_t> ref_topk, louv_fused_topk, louv_imp_topk;
+            std::vector<float>   ref_score, imp_score;
+
+            run_indexer_mode(false, false, false, ref_topk,        &ref_score);
+            run_indexer_mode(false, true,  false, louv_imp_topk,   &imp_score);
+            run_indexer_mode(true,  false, true,  louv_fused_topk, nullptr);
+            run_indexer_mode(true,  true,  true,  louv_imp_topk,   nullptr);
+
+            // Check dense implicit causal mask scores == dense explicit mask scores
+            for (size_t i = 0; i < ref_score.size(); ++i) {
+                const bool r_inf = std::isinf(ref_score[i]) && ref_score[i] < 0;
+                const bool i_inf = std::isinf(imp_score[i]) && imp_score[i] < 0;
+                if (r_inf != i_inf || (!r_inf && std::abs(ref_score[i] - imp_score[i]) > 1.0e-4f)) {
+                    throw std::runtime_error(std::string(tc.name) + ": dense implicit vs explicit score mismatch");
+                }
+            }
+
+            // Check exact top-k set parity (including ties) for Louver + Fused Top-K (both explicit & implicit mask)
+            for (int64_t b = 0; b < tc.n_batch; ++b) {
+                std::vector<int32_t> r_row(ref_topk.begin() + (size_t) b * tc.n_top, ref_topk.begin() + (size_t) (b + 1) * tc.n_top);
+                std::vector<int32_t> f_row(louv_fused_topk.begin() + (size_t) b * tc.n_top, louv_fused_topk.begin() + (size_t) (b + 1) * tc.n_top);
+                std::vector<int32_t> i_row(louv_imp_topk.begin() + (size_t) b * tc.n_top, louv_imp_topk.begin() + (size_t) (b + 1) * tc.n_top);
+                std::sort(r_row.begin(), r_row.end());
+                std::sort(f_row.begin(), f_row.end());
+                std::sort(i_row.begin(), i_row.end());
+                if (r_row != f_row) {
+                    std::fprintf(stderr, "QSA Louver+Fused [%s] row %lld mismatch vs dense explicit top-k\n", tc.name, (long long) b);
+                    throw std::runtime_error(std::string(tc.name) + ": Louver+Fused explicit parity mismatch");
+                }
+                if (r_row != i_row) {
+                    std::fprintf(stderr, "QSA Louver+Fused+Implicit [%s] row %lld mismatch vs dense explicit top-k\n", tc.name, (long long) b);
+                    throw std::runtime_error(std::string(tc.name) + ": Louver+Fused+Implicit parity mismatch");
+                }
+            }
+            std::fprintf(stderr, "QSA Louver+Fused+Implicit op parity [%-20s] PASS\n", tc.name);
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(cuda_backend);
+        ggml_backend_free(cpu_backend);
+    }
+
+    // End-to-end Qwen4Exp parity: n_batch = 64 > 8 crossing all_pools_live threshold (n_top_pool = 16 -> 64 tokens)
+    ggml_backend_dev_t e2e_gpu = cuda_dev ? cuda_dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (e2e_gpu != nullptr) {
+        auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        tensor_data_params data = { seed + 17, 0.1f };
+        auto mp = llama_model_default_params();
+        ggml_backend_dev_t devices[] = { e2e_gpu, nullptr };
+        mp.devices = devices;
+        mp.n_gpu_layers = 99;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &data, mp));
+        if (!model) {
+            throw std::runtime_error("QSA Louver+Fused E2E: failed to init model");
+        }
+
+        const auto prefill_tokens = get_tokens(128, 128, seed + 21);
+        const auto decode_tokens  = get_tokens(16,  128, seed + 22);
+
+        auto run_e2e = [&](const char * louver_val, const char * imp_val) -> std::vector<float> {
+            env_guard lg("BEEHIVE_INDEXER_LOUVER", louver_val);
+            env_guard ig("LLAMA_QSA_IMPLICIT_MASK", imp_val);
+            auto cp = llama_context_default_params();
+            cp.n_ctx           = 1024;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+            cp.offload_kqv     = true;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("QSA Louver+Fused E2E: failed to init ctx");
+            }
+            std::vector<float> all_logits;
+            for (size_t off = 0; off < prefill_tokens.size(); off += 64) {
+                std::vector<llama_token> chunk(prefill_tokens.begin() + off, prefill_tokens.begin() + off + 64);
+                auto l = kvarn_restore_decode(ctx.get(), chunk, llama_pos(off), 0);
+                all_logits.insert(all_logits.end(), l.begin(), l.end());
+            }
+            for (size_t i = 0; i < decode_tokens.size(); ++i) {
+                auto l = kvarn_restore_decode(ctx.get(), { decode_tokens[i] }, llama_pos(128 + i), 0);
+                all_logits.insert(all_logits.end(), l.begin(), l.end());
+            }
+            return all_logits;
+        };
+
+        const auto ref_logits  = run_e2e("0", "0");
+        const auto exp_logits  = run_e2e("1", "0");
+        const auto imp_logits  = run_e2e("1", "1");
+
+        const double e_exp = nmse(ref_logits, exp_logits);
+        const double e_imp = nmse(ref_logits, imp_logits);
+        std::fprintf(stderr, "QSA Louver+Fused E2E (n_ubatch=64, 128pp+16dec): exp_NMSE=%.3e imp_NMSE=%.3e\n", e_exp, e_imp);
+        if (!(e_exp < 1.0e-5) || !(e_imp < 1.0e-5)) {
+            throw std::runtime_error("QSA Louver+Fused E2E logit NMSE >= 1e-5");
+        }
+    }
+
+    return 0;
+}
+
+static int test_qsa_packed_verify_oracle(const size_t seed) {
+    struct env_guard {
+        const char * name;
+        std::string  prev;
+        bool         had_prev = false;
+
+        env_guard(const char * n, const char * val) : name(n) {
+            if (const char * cur = std::getenv(n)) {
+                had_prev = true;
+                prev = cur;
+            }
+            set(val);
+        }
+        ~env_guard() {
+            set(had_prev ? prev.c_str() : nullptr);
+        }
+        void set(const char * val) const {
+#ifdef _WIN32
+            _putenv_s(name, val ? val : "");
+#else
+            if (val && val[0] != '\0') { setenv(name, val, 1); } else { unsetenv(name); }
+#endif
+        }
+    };
+
+    struct qsa_rows_capture {
+        bool active = false;
+        std::vector<std::pair<std::string, std::pair<int64_t, std::vector<int32_t>>>> layers;
+    };
+
+    const auto qsa_rows_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * cap = (qsa_rows_capture *) user_data;
+        const char * name = ggml_get_name(t);
+        const bool want = cap->active && t->type == GGML_TYPE_I32 && t->op != GGML_OP_VIEW &&
+                ggml_is_contiguous(t) && std::strncmp(name, "kv_rows_qsa-", 12) == 0 &&
+                std::strstr(name, " (view)") == nullptr;
+        if (ask) {
+            return want;
+        }
+        if (want) {
+            std::vector<int32_t> buf(ggml_nelements(t));
+            ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+            auto it = std::find_if(cap->layers.begin(), cap->layers.end(),
+                    [&](const auto & e) { return e.first == name; });
+            if (it == cap->layers.end()) {
+                cap->layers.emplace_back(name, std::make_pair(t->ne[0], std::move(buf)));
+            } else {
+                it->second = std::make_pair(t->ne[0], std::move(buf));
+            }
+        }
+        return true;
+    };
+
+    const auto greedy_tok = [](const float * logits, uint32_t n_vocab) -> llama_token {
+        llama_token best = 0;
+        float best_val = logits[0];
+        for (uint32_t v = 1; v < n_vocab; ++v) {
+            if (logits[v] > best_val) {
+                best_val = logits[v];
+                best = llama_token(v);
+            }
+        }
+        return best;
+    };
+
+    const auto capture_gdn_state = [](llama_context * ctx, llama_seq_id seq_id) -> std::vector<uint8_t> {
+        const size_t sz = llama_state_seq_get_size_ext(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (sz == 0) {
+            throw std::runtime_error("QSA packed verify: empty GDN partial state");
+        }
+        std::vector<uint8_t> buf(sz);
+        const size_t got = llama_state_seq_get_data_ext(ctx, buf.data(), buf.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (got != sz) {
+            throw std::runtime_error("QSA packed verify: GDN partial state size mismatch");
+        }
+        return buf;
+    };
+
+    const auto extract_kv_pos_row = [](llama_context * ctx, const std::vector<int32_t> & data, int64_t ne0, int64_t row_idx) {
+        auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        if (!hyb) {
+            throw std::runtime_error("QSA packed verify: expected llama_memory_hybrid_idx");
+        }
+        auto * kv = dynamic_cast<llama_kv_cache *>(hyb->get_mem_attn());
+        if (!kv) {
+            throw std::runtime_error("QSA packed verify: expected llama_kv_cache");
+        }
+        const auto & cells = kv->get_cells(0);
+        std::vector<llama_pos> pos_list;
+        const int64_t off = row_idx * ne0;
+        for (int64_t r = 0; r < ne0; ++r) {
+            const int32_t cid = data[size_t(off + r)];
+            if (cid >= 0) {
+                pos_list.push_back(cells.pos_get(uint32_t(cid)));
+            }
+        }
+        std::sort(pos_list.begin(), pos_list.end());
+        return pos_list;
+    };
+
+    struct batch_item {
+        llama_token  tok;
+        llama_pos    pos;
+        llama_seq_id seq;
+        bool         out;
+    };
+
+    const auto run_batch = [](
+            llama_context * ctx,
+            const std::vector<batch_item> & items,
+            uint32_t n_vocab,
+            qsa_rows_capture & cap) {
+        cap.layers.clear();
+        cap.active = true;
+        common_batch batch(ctx);
+        std::vector<int32_t> out_indices;
+        for (size_t i = 0; i < items.size(); ++i) {
+            batch.add(items[i].tok, items[i].pos, items[i].seq, items[i].out);
+            if (items[i].out) {
+                out_indices.push_back(int32_t(i));
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            cap.active = false;
+            throw std::runtime_error("QSA packed verify: llama_process failed");
+        }
+        cap.active = false;
+        std::vector<std::vector<float>> out_logits;
+        out_logits.reserve(out_indices.size());
+        for (int32_t idx : out_indices) {
+            const float * l = llama_get_logits_ith(ctx, idx);
+            if (!l) {
+                throw std::runtime_error("QSA packed verify: missing logits");
+            }
+            for (uint32_t v = 0; v < n_vocab; ++v) {
+                if (!std::isfinite(l[v])) {
+                    throw std::runtime_error("QSA packed verify: non-finite logits");
+                }
+            }
+            out_logits.emplace_back(l, l + n_vocab);
+        }
+        return out_logits;
+    };
+
+    env_guard clear_kv_rows_disable("LLAMA_KV_ROWS_DISABLE", nullptr);
+
+    // 4-layer synthetic Qwen4Exp MoE model: layers 0,2 = GDN recurrent, layers 1,3 = QSA full attention.
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, false, 4);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+
+    tensor_data_params data = { seed, 0.1f };
+
+    std::vector<std::pair<const char *, ggml_backend_dev_t>> targets;
+    targets.push_back({ "CPU", ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) });
+    if (auto * gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        targets.push_back({ "GPU", gpu_dev });
+    }
+
+    for (const auto & [dev_label, dev] : targets) {
+        if (!dev) {
+            continue;
+        }
+        auto mp = llama_model_default_params();
+        ggml_backend_dev_t devices[] = { dev, nullptr };
+        mp.devices = devices;
+        mp.n_gpu_layers = (dev_label[0] == 'G') ? 99 : 0;
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &data, mp));
+        if (!model) {
+            throw std::runtime_error("QSA packed verify: failed to create model");
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const auto prompt0 = get_tokens(160, n_vocab, seed + 11);
+        const auto prompt1 = get_tokens(160, n_vocab, seed + 22);
+        const auto prompt2 = get_tokens(32,  n_vocab, seed + 33);
+
+        auto make_ctx_params = [&](uint32_t n_seq_max, uint32_t kv_resident, qsa_rows_capture * cap) {
+            auto cp = llama_context_default_params();
+            cp.n_ctx           = 1024;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 256;
+            cp.n_seq_max       = n_seq_max;
+            cp.n_rs_seq        = 24;
+            cp.n_threads       = cp.n_threads_batch = 2;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.kv_unified      = true;
+            cp.offload_kqv     = (dev_label[0] == 'G');
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.kv_resident     = kv_resident;
+            cp.cb_eval         = qsa_rows_cb;
+            cp.cb_eval_user_data = cap;
+            return cp;
+        };
+
+        struct serial_ref {
+            std::vector<llama_token>                     tokens;     // 36 tokens (tokens[0] from prompt tail; tokens[i] decoded at 160+i)
+            std::vector<std::vector<float>>              logits;     // 35 logit vectors at pos 160..194
+            std::vector<std::vector<std::vector<llama_pos>>> kv_pos; // [step][layer_idx] sorted positions
+            std::vector<uint8_t>                         gdn_178;    // GDN partial state after 1-token decode at pos 177
+            std::vector<uint8_t>                         gdn_194;    // GDN partial state after 1-token decode at pos 193
+        };
+
+        const auto build_serial_ref = [&](const std::vector<llama_token> & prompt) -> serial_ref {
+            serial_ref ref;
+            qsa_rows_capture cap;
+            auto cp = make_ctx_params(1, 0, &cap);
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("QSA packed verify: failed to create serial reference context");
+            }
+            std::vector<batch_item> pre;
+            pre.reserve(prompt.size());
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                pre.push_back({ prompt[i], llama_pos(i), 0, i + 1 == prompt.size() });
+            }
+            auto l_pre = run_batch(ctx.get(), pre, n_vocab, cap);
+            ref.tokens.push_back(greedy_tok(l_pre[0].data(), n_vocab));
+
+            for (int step = 0; step < 35; ++step) {
+                auto l_step = run_batch(ctx.get(), {{ ref.tokens.back(), llama_pos(160 + step), 0, true }}, n_vocab, cap);
+                if (cap.layers.size() != 2) {
+                    throw std::runtime_error("QSA packed verify: expected 2 QSA kv_rows tensors");
+                }
+                std::vector<std::vector<llama_pos>> step_pos;
+                for (const auto & layer : cap.layers) {
+                    step_pos.push_back(extract_kv_pos_row(ctx.get(), layer.second.second, layer.second.first, 0));
+                }
+                ref.kv_pos.push_back(std::move(step_pos));
+                ref.logits.push_back(l_step[0]);
+                ref.tokens.push_back(greedy_tok(l_step[0].data(), n_vocab));
+                if (160 + step == 177) {
+                    ref.gdn_178 = capture_gdn_state(ctx.get(), 0);
+                }
+                if (160 + step == 193) {
+                    ref.gdn_194 = capture_gdn_state(ctx.get(), 0);
+                }
+            }
+            return ref;
+        };
+
+        const serial_ref ref0 = build_serial_ref(prompt0);
+        const serial_ref ref1 = build_serial_ref(prompt1);
+
+        struct pass_cfg {
+            const char * name;
+            uint32_t     kv_resident;
+            const char * gather_rows_env;
+        };
+        const pass_cfg passes[] = {
+            { "untiered",          0,  nullptr },
+            { "kv_res=64",         64, nullptr },
+            { "kv_res=64,g=2048",  64, "2048"  },
+            { "kv_res=64,g=540",   64, "540"   },
+        };
+
+        struct oracle_record {
+            std::vector<std::vector<std::pair<std::string, std::pair<int64_t, std::vector<int32_t>>>>> kv_rows_steps;
+            std::vector<std::vector<float>> logit_steps;
+            std::vector<uint8_t> gdn_post_rollback;
+            std::vector<uint8_t> gdn_178;
+            std::vector<uint8_t> gdn_194;
+        };
+        oracle_record untiered_oracle;
+
+        for (size_t pass_idx = 0; pass_idx < sizeof(passes) / sizeof(passes[0]); ++pass_idx) {
+            const auto & pc = passes[pass_idx];
+            env_guard gather_env("BEEHIVE_KV_GATHER_ROWS", pc.gather_rows_env);
+
+            qsa_rows_capture cap;
+            auto cp = make_ctx_params(3, pc.kv_resident, &cap);
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("QSA packed verify: failed to create test context");
+            }
+            llama_memory_t mem = llama_get_memory(ctx.get());
+
+            size_t step_rec_idx = 0;
+            const auto check_step_kv_rows = [&](
+                    const char * tag,
+                    const std::vector<std::pair<const serial_ref *, std::pair<int, int>>> & row_refs) {
+                if (cap.layers.size() != 2) {
+                    std::fprintf(stderr, "DEBUG %s: cap.layers.size()=%zu\n", tag, cap.layers.size());
+                    for (const auto & l : cap.layers) {
+                        std::fprintf(stderr, "  layer=%s ne0=%lld len=%zu\n", l.first.c_str(), (long long) l.second.first, l.second.second.size());
+                    }
+                    throw std::runtime_error(std::string(tag) + ": expected 2 QSA kv_rows layers");
+                }
+                if (pass_idx == 0) {
+                    untiered_oracle.kv_rows_steps.push_back(cap.layers);
+                } else {
+                    const auto & ref_layers = untiered_oracle.kv_rows_steps.at(step_rec_idx);
+                    if (ref_layers.size() != cap.layers.size()) {
+                        throw std::runtime_error(std::string(tag) + ": QSA layer count mismatch vs untiered");
+                    }
+                    for (size_t li = 0; li < cap.layers.size(); ++li) {
+                        if (ref_layers[li].first != cap.layers[li].first ||
+                                ref_layers[li].second.first != cap.layers[li].second.first ||
+                                ref_layers[li].second.second != cap.layers[li].second.second) {
+                            throw std::runtime_error(std::string(tag) + ": exact kv_rows IDs mismatch vs untiered");
+                        }
+                    }
+                }
+                for (size_t ri = 0; ri < row_refs.size(); ++ri) {
+                    const serial_ref * sr = row_refs[ri].first;
+                    if (!sr) {
+                        continue;
+                    }
+                    const int query_row = row_refs[ri].second.first;
+                    const int ref_step  = row_refs[ri].second.second;
+                    for (size_t li = 0; li < cap.layers.size(); ++li) {
+                        const auto got_pos = extract_kv_pos_row(
+                                ctx.get(), cap.layers[li].second.second, cap.layers[li].second.first, query_row);
+                        if (got_pos != sr->kv_pos[ref_step][li]) {
+                            // On GPU, n=1 serial_ref uses GEMV while n>=15 packed uses tensor-core GEMM;
+                            // allow at most 1 boundary pool-block (kpool=4) tie-break swap vs serial_ref on GPU,
+                            // while keeping tiered passes strictly exact against GPU untiered_oracle above.
+                            if (dev_label[0] == 'G') {
+                                std::vector<llama_pos> diff_buf;
+                                std::set_symmetric_difference(
+                                        got_pos.begin(), got_pos.end(),
+                                        sr->kv_pos[ref_step][li].begin(), sr->kv_pos[ref_step][li].end(),
+                                        std::back_inserter(diff_buf));
+                                if (diff_buf.size() <= 8) {
+                                    continue;
+                                }
+                            }
+                            throw std::runtime_error(std::string(tag) + ": QSA kv_rows logical pos mismatch vs serial ref");
+                        }
+                    }
+                }
+                ++step_rec_idx;
+            };
+
+            size_t logit_rec_idx = 0;
+            const auto check_logits = [&](
+                    const char * tag,
+                    const std::vector<float> & got,
+                    const std::vector<float> & ref,
+                    llama_token expected_greedy) {
+                if (pass_idx == 0) {
+                    untiered_oracle.logit_steps.push_back(got);
+                } else {
+                    const double eo = nmse(untiered_oracle.logit_steps.at(logit_rec_idx), got);
+                    if (!(eo < 1.0e-5)) {
+                        std::fprintf(stderr, "QSA packed verify [%s %s] %s vs untiered NMSE=%.6g >= 1e-5\n",
+                                dev_label, pc.name, tag, eo);
+                        throw std::runtime_error(std::string(tag) + ": logit NMSE vs untiered >= 1e-5");
+                    }
+                }
+                ++logit_rec_idx;
+                const double e = nmse(ref, got);
+                const double tol = (dev_label[0] == 'G') ? 1.0e-3 : 1.0e-5;
+                if (!(e < tol)) {
+                    std::fprintf(stderr, "QSA packed verify [%s %s] %s NMSE=%.6g >= %.6g\n",
+                            dev_label, pc.name, tag, e, tol);
+                    throw std::runtime_error(std::string(tag) + ": logit NMSE >= tol");
+                }
+                if (greedy_tok(got.data(), n_vocab) != expected_greedy) {
+                    throw std::runtime_error(std::string(tag) + ": greedy next token mismatch");
+                }
+            };
+
+            // Phase A: prefill 3 sequences (336 active tokens > 256 resident tokens = 64 slots) + create mid-heap holes in kv_unified.
+            {
+                std::vector<batch_item> b0, b1, b2a, b2b;
+                for (size_t i = 0; i < 15; ++i)             b2a.push_back({ prompt2[i],      llama_pos(i),      2, false });
+                for (size_t i = 0; i < prompt0.size(); ++i) b0.push_back ({ prompt0[i],      llama_pos(i),      0, false });
+                for (size_t i = 15; i < 32; ++i)            b2b.push_back({ prompt2[i],      llama_pos(i),      2, false });
+                b2b.push_back({ prompt2[0], llama_pos(32), 2, false });
+                for (size_t i = 0; i < prompt1.size(); ++i) b1.push_back ({ prompt1[i],      llama_pos(i),      1, false });
+                run_batch(ctx.get(), b2a, n_vocab, cap);
+                run_batch(ctx.get(), b0,  n_vocab, cap);
+                run_batch(ctx.get(), b2b, n_vocab, cap);
+                run_batch(ctx.get(), b1,  n_vocab, cap);
+                if (!llama_memory_seq_rm(mem, 2, 16, -1)) {
+                    throw std::runtime_error("QSA packed verify: Phase A seq_rm failed");
+                }
+            }
+
+            // Phase B: n_tokens = 15 realized rows across 3 sequences (5 + 5 + 5), exceeding n_slots = 64 in packed batch.
+            {
+                std::vector<batch_item> b15;
+                std::vector<std::pair<const serial_ref *, std::pair<int, int>>> refs;
+                for (int k = 0; k < 5; ++k) {
+                    b15.push_back({ ref0.tokens[k], llama_pos(160 + k), 0, true });
+                    refs.push_back({ &ref0, { k, k } });
+                }
+                for (int k = 0; k < 5; ++k) {
+                    b15.push_back({ ref1.tokens[k], llama_pos(160 + k), 1, true });
+                    refs.push_back({ &ref1, { 5 + k, k } });
+                }
+                for (int k = 0; k < 5; ++k) {
+                    b15.push_back({ prompt2[16 + k], llama_pos(16 + k), 2, false });
+                }
+                auto l15 = run_batch(ctx.get(), b15, n_vocab, cap);
+                check_step_kv_rows("phaseB_n15", refs);
+                for (int k = 0; k < 5; ++k) {
+                    check_logits("phaseB_seq0", l15[k],     ref0.logits[k], ref0.tokens[k + 1]);
+                    check_logits("phaseB_seq1", l15[5 + k], ref1.logits[k], ref1.tokens[k + 1]);
+                }
+            }
+
+            // Phase C: n_tokens = 16 realized rows across seq 0 + seq 1 (8 + 8), disjoint sparse selections > n_slots = 64.
+            {
+                std::vector<batch_item> b16;
+                std::vector<std::pair<const serial_ref *, std::pair<int, int>>> refs;
+                for (int k = 0; k < 8; ++k) {
+                    b16.push_back({ ref0.tokens[5 + k], llama_pos(165 + k), 0, true });
+                    refs.push_back({ &ref0, { k, 5 + k } });
+                }
+                for (int k = 0; k < 8; ++k) {
+                    b16.push_back({ ref1.tokens[5 + k], llama_pos(165 + k), 1, true });
+                    refs.push_back({ &ref1, { 8 + k, 5 + k } });
+                }
+                auto l16 = run_batch(ctx.get(), b16, n_vocab, cap);
+                check_step_kv_rows("phaseC_n16", refs);
+                for (int k = 0; k < 8; ++k) {
+                    check_logits("phaseC_seq0", l16[k],     ref0.logits[5 + k], ref0.tokens[6 + k]);
+                    check_logits("phaseC_seq1", l16[8 + k], ref1.logits[5 + k], ref1.tokens[6 + k]);
+                }
+            }
+
+            // Phase D1: n_tokens = 17 realized rows (16 -> 17 staged threshold, non-contiguous hole fill) on seq 0, reject verify 1..16 (pos 174).
+            {
+                std::vector<batch_item> b17;
+                for (int k = 0; k < 17; ++k) {
+                    const llama_token tok = (k == 0) ? ref0.tokens[13] : llama_token((ref0.tokens[13 + k] + 5) % n_vocab);
+                    b17.push_back({ tok, llama_pos(173 + k), 0, k == 0 });
+                }
+                auto l17 = run_batch(ctx.get(), b17, n_vocab, cap);
+                check_step_kv_rows("phaseD1_n17_rej1", {{ &ref0, { 0, 13 } }});
+                check_logits("phaseD1_off0", l17[0], ref0.logits[13], ref0.tokens[14]);
+                if (!llama_memory_seq_rm(mem, 0, 174, -1)) {
+                    throw std::runtime_error("QSA packed verify: Phase D1 seq_rm(pos 174) failed");
+                }
+            }
+
+            // Phase D2: 18-token batch (base 174 + 17 verify tokens 0..16) on seq 0, forced rejection at verify pos 0 (pos 175).
+            {
+                std::vector<batch_item> b18;
+                for (int k = 0; k < 18; ++k) {
+                    const llama_token tok = (k == 0) ? ref0.tokens[14] : llama_token((ref0.tokens[14 + k] + 7) % n_vocab);
+                    b18.push_back({ tok, llama_pos(174 + k), 0, k == 0 });
+                }
+                auto l18 = run_batch(ctx.get(), b18, n_vocab, cap);
+                check_step_kv_rows("phaseD2_n18_rej0", {{ &ref0, { 0, 14 } }});
+                check_logits("phaseD2_off0", l18[0], ref0.logits[14], ref0.tokens[15]);
+                if (!llama_memory_seq_rm(mem, 0, 175, -1)) {
+                    throw std::runtime_error("QSA packed verify: Phase D2 seq_rm(pos 175) failed");
+                }
+            }
+
+            // Phase D3: 17-token verify batch with own-token appends (accept 0..1 at 175..176, reject at verify pos 2 = pos 177).
+            {
+                std::vector<batch_item> b17;
+                std::vector<std::pair<const serial_ref *, std::pair<int, int>>> refs;
+                for (int k = 0; k < 17; ++k) {
+                    const llama_token tok = (k < 2) ? ref0.tokens[15 + k] : llama_token((ref0.tokens[15 + k] + 9) % n_vocab);
+                    b17.push_back({ tok, llama_pos(175 + k), 0, k < 2 });
+                    if (k < 2) {
+                        refs.push_back({ &ref0, { k, 15 + k } });
+                    }
+                }
+                auto l17 = run_batch(ctx.get(), b17, n_vocab, cap);
+                check_step_kv_rows("phaseD3_n17_rej2", refs);
+                for (int k = 0; k < 2; ++k) {
+                    check_logits("phaseD3_off", l17[k], ref0.logits[15 + k], ref0.tokens[16 + k]);
+                }
+                if (!llama_memory_seq_rm(mem, 0, 177, -1)) {
+                    throw std::runtime_error("QSA packed verify: Phase D3 seq_rm(pos 177) failed");
+                }
+            }
+
+            // Phase E: GDN state check + checkpoint save/restore after rollback into seq 2, then 17-token verify + reject at pos 16.
+            {
+                const auto gdn_post = capture_gdn_state(ctx.get(), 0);
+                if (pass_idx == 0) {
+                    untiered_oracle.gdn_post_rollback = gdn_post;
+                } else if (gdn_post != untiered_oracle.gdn_post_rollback) {
+                    throw std::runtime_error("QSA packed verify: GDN state post-rollback mismatch vs untiered");
+                }
+
+                const size_t ckpt_sz = llama_state_seq_get_size(ctx.get(), 0);
+                std::vector<uint8_t> ckpt(ckpt_sz);
+                if (llama_state_seq_get_data(ctx.get(), ckpt.data(), ckpt.size(), 0) != ckpt_sz) {
+                    throw std::runtime_error("QSA packed verify: llama_state_seq_get_data failed");
+                }
+
+                // Clear seq 0 and seq 2, restore checkpoint into seq 2.
+                llama_memory_seq_rm(mem, 0, -1, -1);
+                llama_memory_seq_rm(mem, 2, -1, -1);
+                if (llama_state_seq_set_data(ctx.get(), ckpt.data(), ckpt.size(), 2) != ckpt_sz) {
+                    throw std::runtime_error("QSA packed verify: llama_state_seq_set_data failed");
+                }
+
+                // Flush 1 token at pos 177 on restored seq 2 and verify GDN state bytes + logits.
+                auto l_177 = run_batch(ctx.get(), {{ ref0.tokens[17], 177, 2, true }}, n_vocab, cap);
+                check_step_kv_rows("phaseE_restore_177", {{ &ref0, { 0, 17 } }});
+                check_logits("phaseE_restore_177", l_177[0], ref0.logits[17], ref0.tokens[18]);
+                const auto gdn_178 = capture_gdn_state(ctx.get(), 2);
+                if (pass_idx == 0) {
+                    untiered_oracle.gdn_178 = gdn_178;
+                } else if (gdn_178 != untiered_oracle.gdn_178) {
+                    throw std::runtime_error("QSA packed verify: GDN state at 178 mismatch vs untiered");
+                }
+
+                // Now run 17-token verify batch on restored seq 2 (pos 178..194) and reject at verify position 16 (pos 194).
+                std::vector<batch_item> b17;
+                std::vector<std::pair<const serial_ref *, std::pair<int, int>>> refs;
+                for (int k = 0; k < 17; ++k) {
+                    const llama_token tok = (k < 16) ? ref0.tokens[18 + k] : llama_token((ref0.tokens[18 + k] + 3) % n_vocab);
+                    b17.push_back({ tok, llama_pos(178 + k), 2, k < 16 });
+                    if (k < 16) {
+                        refs.push_back({ &ref0, { k, 18 + k } });
+                    }
+                }
+                auto l17 = run_batch(ctx.get(), b17, n_vocab, cap);
+                check_step_kv_rows("phaseE_n17_rej16", refs);
+                for (int k = 0; k < 16; ++k) {
+                    check_logits("phaseE_off", l17[k], ref0.logits[18 + k], ref0.tokens[19 + k]);
+                }
+                if (!llama_memory_seq_rm(mem, 2, 194, -1)) {
+                    throw std::runtime_error("QSA packed verify: Phase E seq_rm(pos 16) failed");
+                }
+                const auto gdn_194 = capture_gdn_state(ctx.get(), 2);
+                if (pass_idx == 0) {
+                    untiered_oracle.gdn_194 = gdn_194;
+                } else if (gdn_194 != untiered_oracle.gdn_194) {
+                    throw std::runtime_error("QSA packed verify: GDN state at 194 mismatch vs untiered");
+                }
+            }
+
+            // Phase F: multi-sequence n_tokens = 18 (> 16) non-contiguous packed decode across seq 1 + seq 2.
+            {
+                std::vector<batch_item> b18;
+                std::vector<std::pair<const serial_ref *, std::pair<int, int>>> refs;
+                for (int k = 0; k < 9; ++k) {
+                    b18.push_back({ ref1.tokens[13 + k], llama_pos(173 + k), 1, true });
+                    refs.push_back({ &ref1, { k, 13 + k } });
+                }
+                for (int k = 0; k < 9; ++k) {
+                    b18.push_back({ ref0.tokens[34], llama_pos(194 + k), 2, k == 0 });
+                    if (k == 0) {
+                        refs.push_back({ &ref0, { 9, 34 } });
+                    }
+                }
+                auto l18 = run_batch(ctx.get(), b18, n_vocab, cap);
+                check_step_kv_rows("phaseF_n18_multiseq", refs);
+                for (int k = 0; k < 9; ++k) {
+                    check_logits("phaseF_seq1", l18[k], ref1.logits[13 + k], ref1.tokens[14 + k]);
+                }
+                check_logits("phaseF_seq2", l18[9], ref0.logits[34], ref0.tokens[35]);
+            }
+
+            std::fprintf(stderr, "QSA packed verify oracle [%s %-16s] PASS (15/16/17/18 rows, rollback 0/1/3/16, ckpt restore, GDN+kv_rows exact)\n",
+                    dev_label, pc.name);
+        }
+    }
+
+    // Tight capacity boundary E2E oracle (capacity - 1, capacity, capacity + 1) with exact QSA tail + kv_tail_tokens on CPU and GPU.
+    {
+        auto gguf_cap = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, false, 4);
+        gguf_set_val_u32(gguf_cap.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 16);
+
+        for (const auto & [dev_label, dev] : targets) {
+            if (!dev) {
+                continue;
+            }
+            auto mp = llama_model_default_params();
+            ggml_backend_dev_t devices[] = { dev, nullptr };
+            mp.devices = devices;
+            mp.n_gpu_layers = (dev_label[0] == 'G') ? 99 : 0;
+            llama_model_ptr cap_model(llama_model_init_from_user(gguf_cap.get(), set_tensor_data, &data, mp));
+            if (!cap_model) {
+                throw std::runtime_error("QSA capacity verify: failed to create model");
+            }
+
+            const uint32_t cap_vocab = llama_vocab_n_tokens(llama_model_get_vocab(cap_model.get()));
+            // 287 = 71 * 4 + 3 -> forces 3 incomplete QSA tail tokens; +8=295, +9=304, +72=376 (376 % 4 == 0, then +3=379)
+            const auto p_pre   = get_tokens(287, cap_vocab, seed + 101);
+            const auto p_b8    = get_tokens(8,   cap_vocab, seed + 102);
+            const auto p_b9    = get_tokens(9,   cap_vocab, seed + 103);
+            const auto p_b75   = get_tokens(75,  cap_vocab, seed + 104);
+
+            auto make_cap_cp = [&](uint32_t kv_resident, uint32_t kv_tail_tokens) {
+                auto cp = llama_context_default_params();
+                cp.n_ctx           = 1024;
+                cp.n_batch         = 512;
+                cp.n_ubatch        = 128;
+                cp.n_seq_max       = 1;
+                cp.n_rs_seq        = 24;
+                cp.n_threads       = cp.n_threads_batch = 2;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.kv_unified      = true;
+                cp.offload_kqv     = (dev_label[0] == 'G');
+                cp.type_k          = GGML_TYPE_F16;
+                cp.type_v          = GGML_TYPE_F16;
+                cp.kv_resident     = kv_resident;
+                cp.kv_tail_tokens  = kv_tail_tokens;
+                cp.kv_tail_type    = GGML_TYPE_F16;
+                return cp;
+            };
+
+            auto run_cap_seq = [&](uint32_t kv_resident, uint32_t kv_tail_tokens, const char * gather_env,
+                    uint32_t expected_rows, uint32_t expected_chunk_n8, uint32_t expected_chunk_n75) {
+                env_guard g_env("BEEHIVE_KV_GATHER_ROWS", gather_env);
+                auto cp = make_cap_cp(kv_resident, kv_tail_tokens);
+                llama_context_ptr ctx(llama_init_from_model(cap_model.get(), cp));
+                if (!ctx) {
+                    throw std::runtime_error("QSA capacity verify: failed to create context");
+                }
+                if (expected_rows > 0) {
+                    auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+                    auto * kv  = hyb ? dynamic_cast<llama_kv_cache *>(hyb->get_mem_attn()) : nullptr;
+                    if (!kv) {
+                        throw std::runtime_error("QSA capacity verify: expected llama_kv_cache");
+                    }
+                    const uint32_t got_rows = kv->get_kv_tier_max_gather_rows(1);
+                    if (got_rows != expected_rows) {
+                        throw std::runtime_error("QSA capacity verify: max_gather_rows mismatch");
+                    }
+                    const uint32_t c_n8  = kv->get_kv_tier_safe_gather_chunk(8,  19, false, 3, 1, 295);
+                    const uint32_t c_n75 = kv->get_kv_tier_safe_gather_chunk(75, 19, true,  3, 1, 379);
+                    if (c_n8 != expected_chunk_n8 || c_n75 != expected_chunk_n75) {
+                        std::fprintf(stderr, "QSA capacity verify [%s g=%s]: got chunk_n8=%u (exp %u), chunk_n75=%u (exp %u)\n",
+                                dev_label, gather_env ? gather_env : "null", c_n8, expected_chunk_n8, c_n75, expected_chunk_n75);
+                        throw std::runtime_error("QSA capacity verify: safe gather chunk mismatch");
+                    }
+                }
+
+                auto eval_vec = [&](const std::vector<llama_token> & toks, llama_pos pos0) -> std::vector<float> {
+                    common_batch batch(ctx.get());
+                    for (size_t i = 0; i < toks.size(); ++i) {
+                        batch.add(toks[i], pos0 + llama_pos(i), 0, i + 1 == toks.size());
+                    }
+                    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        throw std::runtime_error("QSA capacity verify: llama_process failed");
+                    }
+                    const float * l = llama_get_logits_ith(ctx.get(), int32_t(toks.size()) - 1);
+                    if (!l) {
+                        throw std::runtime_error("QSA capacity verify: missing logits");
+                    }
+                    for (uint32_t v = 0; v < cap_vocab; ++v) {
+                        if (!std::isfinite(l[v])) {
+                            throw std::runtime_error("QSA capacity verify: non-finite logits");
+                        }
+                    }
+                    return std::vector<float>(l, l + cap_vocab);
+                };
+
+                std::vector<float> all_logits;
+                auto l0 = eval_vec(p_pre, 0);
+                auto l1 = eval_vec(p_b8,  287);
+                auto l2 = eval_vec(p_b9,  295);
+                auto l3 = eval_vec(p_b75, 304);
+                all_logits.insert(all_logits.end(), l0.begin(), l0.end());
+                all_logits.insert(all_logits.end(), l1.begin(), l1.end());
+                all_logits.insert(all_logits.end(), l2.begin(), l2.end());
+                all_logits.insert(all_logits.end(), l3.begin(), l3.end());
+                return all_logits;
+            };
+
+            const auto oracle_no_tail   = run_cap_seq(0, 0,  nullptr, 0, 0, 0);
+            const auto oracle_with_tail = run_cap_seq(0, 64, nullptr, 0, 0, 0);
+
+            struct cap_case {
+                const char * name;
+                uint32_t     kv_resident;
+                uint32_t     kv_tail_tokens;
+                const char * gather_env;
+                uint32_t     exp_rows;
+                uint32_t     exp_c8;
+                uint32_t     exp_c75;
+            };
+            // For n_q=8, n_kv_sel=19 (unaligned): 8*19=152 pages -> cap-1=151 (608 rows, c8=7), cap=152 (612 rows, c8=8), cap+1=153 (616 rows, c8=8, splits n_q=9).
+            // For g=132 (cap=32 pages): c8=32/19=1, c75=32/9=3.
+            const cap_case cap_cases[] = {
+                { "cap-1_g608",    256, 0,  "608", 608, 7, 16 },
+                { "cap_g612",      256, 0,  "612", 612, 8, 16 },
+                { "cap+1_g616",    256, 0,  "616", 616, 8, 17 },
+                { "tight_g132",    256, 0,  "132", 132, 1, 3  },
+                { "kv_tail64_res", 256, 64, "132", 0,   0, 0  },
+            };
+            for (const auto & cc : cap_cases) {
+                const auto got = run_cap_seq(cc.kv_resident, cc.kv_tail_tokens, cc.gather_env,
+                        cc.exp_rows, cc.exp_c8, cc.exp_c75);
+                const auto & ref = (cc.kv_tail_tokens > 0) ? oracle_with_tail : oracle_no_tail;
+                const double e = nmse(ref, got);
+                if (!(e < 1.0e-5)) {
+                    std::fprintf(stderr, "QSA capacity verify [%s %-14s] NMSE=%.6g >= 1e-5\n",
+                            dev_label, cc.name, e);
+                    throw std::runtime_error("QSA capacity verify: logit NMSE >= 1e-5");
+                }
+                for (size_t seg = 0; seg < 4; ++seg) {
+                    const size_t off = seg * cap_vocab;
+                    if (greedy_tok(got.data() + off, cap_vocab) != greedy_tok(ref.data() + off, cap_vocab)) {
+                        throw std::runtime_error("QSA capacity verify: greedy token mismatch");
+                    }
+                }
+                std::fprintf(stderr, "QSA capacity verify [%s %-14s] PASS (NMSE=%.3e, zero aborts)\n",
+                        dev_label, cc.name, e);
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -1856,6 +2911,238 @@ static int test_qsa_exact_tail(const size_t seed) {
             if (max_error > 1.0e-6f) {
                 throw std::runtime_error("sparse QSA exact-tail logits depend on masked body precision");
             }
+        }
+    }
+    return 0;
+}
+
+static int test_qwen4_layerwise(const size_t seed) {
+    struct lw_env_guard {
+        const char * name;
+        std::string  prev;
+        bool         had_prev = false;
+
+        lw_env_guard(const char * n, const char * val) : name(n) {
+            if (const char * cur = std::getenv(n)) {
+                had_prev = true;
+                prev = cur;
+            }
+            set(val);
+        }
+        ~lw_env_guard() {
+            set(had_prev ? prev.c_str() : nullptr);
+        }
+        void set(const char * val) const {
+#ifdef _WIN32
+            _putenv_s(name, val ? val : "");
+#else
+            if (val && val[0] != '\0') { setenv(name, val, 1); } else { unsetenv(name); }
+#endif
+        }
+    };
+
+    const auto greedy_tok = [](const float * logits, uint32_t n_vocab) -> llama_token {
+        llama_token best = 0;
+        float best_val = logits[0];
+        for (uint32_t v = 1; v < n_vocab; ++v) {
+            if (logits[v] > best_val) {
+                best_val = logits[v];
+                best = llama_token(v);
+            }
+        }
+        return best;
+    };
+
+    // 4-layer synthetic Qwen4Exp MoE model: layers 0,2 = GDN recurrent, layers 1,3 = QSA full attention.
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, false, 4);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+
+    tensor_data_params data = { seed, 0.1f };
+
+    std::vector<std::pair<const char *, ggml_backend_dev_t>> targets;
+    targets.push_back({ "CPU", ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) });
+    if (auto * gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        targets.push_back({ "GPU", gpu_dev });
+    }
+
+    struct arm_cfg {
+        const char * name;
+        uint32_t n_ctx;
+        uint32_t n_batch;
+        uint32_t n_ubatch;
+        uint32_t n_prefill;
+        uint32_t kv_resident;
+        bool     host_experts;
+    };
+    const std::vector<arm_cfg> arms = {
+        { "std_b64_ub16",            512,  64,  16, 64,  0,  false },
+        { "kvres64_b64_ub16",        512,  64,  16, 64,  64, false },
+        { "kvres64_b128_ub32_evict", 1024, 128, 32, 320, 64, false },
+        { "gpu_host_experts",        512,  64,  16, 64,  0,  true  },
+    };
+
+    for (const auto & [dev_label, dev] : targets) {
+        if (!dev) {
+            continue;
+        }
+        for (const auto & arm : arms) {
+            if (arm.host_experts && dev_label[0] != 'G') {
+                continue;
+            }
+            auto mp = llama_model_default_params();
+            ggml_backend_dev_t devices[] = { dev, nullptr };
+            mp.devices = devices;
+            mp.n_gpu_layers = (dev_label[0] == 'G') ? 99 : 0;
+            const llama_model_tensor_buft_override host_exps[] = {
+                { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() },
+                { nullptr, nullptr },
+            };
+            if (arm.host_experts) {
+                mp.tensor_buft_overrides = host_exps;
+            }
+            llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &data, mp));
+            if (!model) {
+                throw std::runtime_error("qwen4 layerwise: failed to create model");
+            }
+
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const auto prompt = get_tokens(arm.n_prefill, n_vocab, seed + 41);
+
+            struct run_out {
+                std::vector<std::vector<float>> logits;
+                std::vector<llama_token>        greedy;
+                std::vector<uint8_t>            gdn_state;
+            };
+
+            const auto run_mode = [&](const char * lw_val) -> run_out {
+                lw_env_guard g("LLAMA_LAYERWISE_PREFILL", lw_val);
+                auto cp = llama_context_default_params();
+                cp.n_ctx           = arm.n_ctx;
+                cp.n_batch         = arm.n_batch;
+                cp.n_ubatch        = arm.n_ubatch;
+                cp.n_seq_max       = 1;
+                cp.n_rs_seq        = 8;
+                cp.n_threads       = cp.n_threads_batch = 2;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.kv_unified      = true;
+                cp.offload_kqv     = (dev_label[0] == 'G');
+                cp.type_k          = GGML_TYPE_F16;
+                cp.type_v          = GGML_TYPE_F16;
+                cp.kv_resident     = arm.kv_resident;
+
+                llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+                if (!ctx) {
+                    throw std::runtime_error("qwen4 layerwise: failed to create context");
+                }
+
+                run_out out;
+                // Prefill in chunks of arm.n_batch (multiple ubatches per batch since arm.n_batch = 4 * arm.n_ubatch).
+                for (uint32_t off = 0; off < arm.n_prefill; off += arm.n_batch) {
+                    const uint32_t cur_n = std::min(arm.n_batch, arm.n_prefill - off);
+                    common_batch batch(ctx.get());
+                    std::vector<int32_t> out_idxs;
+                    for (uint32_t i = 0; i < cur_n; ++i) {
+                        // Request logits at every ubatch boundary so all 4 ubatches are verified.
+                        const bool is_out = ((i + 1) % arm.n_ubatch == 0) || (i + 1 == cur_n);
+                        batch.add(prompt[off + i], llama_pos(off + i), 0, is_out);
+                        if (is_out) {
+                            out_idxs.push_back(int32_t(i));
+                        }
+                    }
+                    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        throw std::runtime_error("qwen4 layerwise: prefill llama_process failed");
+                    }
+                    for (int32_t idx : out_idxs) {
+                        const float * l = llama_get_logits_ith(ctx.get(), idx);
+                        if (!l) {
+                            throw std::runtime_error("qwen4 layerwise: missing prefill logits");
+                        }
+                        for (uint32_t v = 0; v < n_vocab; ++v) {
+                            if (!std::isfinite(l[v])) {
+                                throw std::runtime_error("qwen4 layerwise: non-finite prefill logits");
+                            }
+                        }
+                        out.logits.emplace_back(l, l + n_vocab);
+                        out.greedy.push_back(greedy_tok(l, n_vocab));
+                    }
+                }
+
+                // Follow-up 4-token decode after layer-wise prefill.
+                llama_token next_tok = out.greedy.back();
+                for (uint32_t step = 0; step < 4; ++step) {
+                    common_batch batch(ctx.get());
+                    batch.add(next_tok, llama_pos(arm.n_prefill + step), 0, true);
+                    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        throw std::runtime_error("qwen4 layerwise: decode llama_process failed");
+                    }
+                    const float * l = llama_get_logits_ith(ctx.get(), 0);
+                    if (!l) {
+                        throw std::runtime_error("qwen4 layerwise: missing decode logits");
+                    }
+                    out.logits.emplace_back(l, l + n_vocab);
+                    next_tok = greedy_tok(l, n_vocab);
+                    out.greedy.push_back(next_tok);
+                }
+
+                const size_t gdn_sz = llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (gdn_sz == 0) {
+                    throw std::runtime_error("qwen4 layerwise: empty GDN partial state");
+                }
+                out.gdn_state.resize(gdn_sz);
+                if (llama_state_seq_get_data_ext(ctx.get(), out.gdn_state.data(), out.gdn_state.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != gdn_sz) {
+                    throw std::runtime_error("qwen4 layerwise: GDN state size mismatch");
+                }
+                return out;
+            };
+
+            const auto ref = run_mode("0");
+            const auto cand = run_mode("2");
+
+            if (ref.logits.size() != cand.logits.size()) {
+                throw std::runtime_error("qwen4 layerwise: logit step count mismatch");
+            }
+            double max_nmse = 0.0;
+            for (size_t i = 0; i < ref.logits.size(); ++i) {
+                const double e = nmse(ref.logits[i], cand.logits[i]);
+                max_nmse = std::max(max_nmse, e);
+                if (!(e < 1.0e-5)) {
+                    std::fprintf(stderr, "qwen4 layerwise [%s %s] step=%zu NMSE=%.6g >= 1e-5\n",
+                            dev_label, arm.name, i, e);
+                    throw std::runtime_error("qwen4 layerwise: logit NMSE >= 1e-5");
+                }
+                if (ref.greedy[i] != cand.greedy[i]) {
+                    std::fprintf(stderr, "qwen4 layerwise [%s %s] step=%zu greedy=%d != ref=%d\n",
+                            dev_label, arm.name, i, cand.greedy[i], ref.greedy[i]);
+                    throw std::runtime_error("qwen4 layerwise: greedy token mismatch");
+                }
+            }
+            if (ref.gdn_state != cand.gdn_state) {
+                // Compare float payloads if non-identical bytes exist due to FMA order; check byte equality first, then tight NMSE.
+                if (ref.gdn_state.size() != cand.gdn_state.size()) {
+                    throw std::runtime_error("qwen4 layerwise: GDN state byte size mismatch");
+                }
+                // Check raw byte parity or float parity on recurrent tensor data.
+                const size_t n_f = ref.gdn_state.size() / sizeof(float);
+                const auto * rf = reinterpret_cast<const float *>(ref.gdn_state.data());
+                const auto * cf = reinterpret_cast<const float *>(cand.gdn_state.data());
+                double num = 0.0, den = 0.0;
+                for (size_t k = 0; k < n_f; ++k) {
+                    if (std::isfinite(rf[k]) && std::isfinite(cf[k])) {
+                        const double d = double(rf[k]) - double(cf[k]);
+                        num += d * d;
+                        den += double(rf[k]) * double(rf[k]);
+                    }
+                }
+                const double gdn_nmse = den > 0.0 ? num / den : num;
+                if (!(gdn_nmse < 1.0e-8)) {
+                    std::fprintf(stderr, "qwen4 layerwise [%s %s] GDN state NMSE=%.6g\n",
+                            dev_label, arm.name, gdn_nmse);
+                    throw std::runtime_error("qwen4 layerwise: GDN state mismatch");
+                }
+            }
+
+            std::fprintf(stderr, "qwen4 layerwise [%s %-22s] PASS (steps=%zu max_nmse=%.3e greedy=exact gdn=parity)\n",
+                    dev_label, arm.name, ref.logits.size(), max_nmse);
         }
     }
     return 0;
@@ -2021,6 +3308,185 @@ static int test_kvarn_state_restore(const size_t seed) {
     }
 
     return failures == 0 ? 0 : 1;
+}
+
+static int test_kvarn_tier_parity(const size_t seed) {
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        fprintf(stderr, "test_kvarn_tier_parity: no GPU device, skipping CUDA KVarN tier parity check\n");
+        return 0;
+    }
+
+    init_normal_pool(seed, 1.0e-2f);
+    auto gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, false, 4);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+
+    tensor_data_params data = { seed, 1.0e-2f };
+    ggml_backend_dev_t devices[] = { gpu_dev, nullptr };
+    auto mp = llama_model_default_params();
+    mp.devices = devices;
+    mp.n_gpu_layers = 99;
+    mp.progress_callback = silent_model_load_progress;
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &data, mp));
+    if (!model) {
+        throw std::runtime_error("test_kvarn_tier_parity: failed to create model");
+    }
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto prefill_toks   = get_tokens(1020, n_vocab, seed + 1);
+    const auto rollover_toks  = get_tokens(12,   n_vocab, seed + 2);
+    const auto side_toks      = get_tokens(32,   n_vocab, seed + 3);
+    const auto side_dec_toks  = get_tokens(4,    n_vocab, seed + 4);
+    const auto post_side_toks = get_tokens(4,    n_vocab, seed + 5);
+    const auto div_a_pre      = get_tokens(64,   n_vocab, seed + 6);
+    const auto div_a_dec      = get_tokens(4,    n_vocab, seed + 7);
+    const auto unrelated_toks = get_tokens(256,  n_vocab, seed + 8);
+    const auto div_b_pre      = get_tokens(132,  n_vocab, seed + 9);
+    const auto div_b_dec      = get_tokens(4,    n_vocab, seed + 10);
+
+    struct kvarn_run_out {
+        std::vector<float> l_prefill;
+        std::vector<float> l_rollover;
+        std::vector<float> l_side;
+        std::vector<float> l_post_side;
+        std::vector<float> l_div_a;
+        std::vector<float> l_div_b;
+        bool tiered = false;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t evictions = 0;
+    };
+
+    auto run_arm = [&](uint32_t kv_res) -> kvarn_run_out {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 2048;
+        cp.n_batch = 256;
+        cp.n_ubatch = 128;
+        cp.n_seq_max = 2;
+        cp.kv_unified = true;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.offload_kqv = true;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kvarn = llama_kvarn_params_for_type(LLAMA_KVARN_K4V4_G128);
+        cp.kv_tail_tokens = 128;
+        cp.kv_resident = kv_res;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) {
+            throw std::runtime_error("test_kvarn_tier_parity: failed to create context");
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem);
+        auto * kvarn_cache = dynamic_cast<llama_kv_cache_kvarn *>(hybrid ? hybrid->get_mem_attn() : mem);
+        if (!kvarn_cache) {
+            throw std::runtime_error("test_kvarn_tier_parity: did not construct KVarN cache");
+        }
+
+        kvarn_run_out out;
+        out.tiered = kvarn_cache->is_kv_tiered();
+        if ((kv_res > 0) != out.tiered) {
+            throw std::runtime_error("test_kvarn_tier_parity: unexpected is_kv_tiered() state");
+        }
+
+        auto run_seq = [&](const std::vector<llama_token> & toks, llama_pos pos0, llama_seq_id seq_id, bool one_by_one) {
+            std::vector<float> last_logits;
+            if (one_by_one) {
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    last_logits = kvarn_restore_decode(ctx.get(), { toks[i] }, pos0 + (llama_pos) i, seq_id);
+                }
+            } else {
+                const size_t step = llama_n_batch(ctx.get());
+                for (size_t off = 0; off < toks.size(); off += step) {
+                    const size_t len = std::min(step, toks.size() - off);
+                    std::vector<llama_token> chunk(toks.begin() + off, toks.begin() + off + len);
+                    last_logits = kvarn_restore_decode(ctx.get(), chunk, pos0 + (llama_pos) off, seq_id);
+                }
+            }
+            return last_logits;
+        };
+
+        // 1. Prefill past resident boundary (1020 tokens across 128-token ubatches -> 8 groups > 6 resident slots)
+        out.l_prefill = run_seq(prefill_toks, 0, 0, false);
+
+        // 2. Exact-tail rollover during decode (1020 -> 1032 crossing 1024 boundary)
+        out.l_rollover = run_seq(rollover_toks, 1020, 0, true);
+        const llama_pos ckpt_pos = 1032;
+
+        // 3. Interleaved side request on seq 1, then release seq 1 and continue seq 0
+        run_seq(side_toks, 0, 1, false);
+        out.l_side = run_seq(side_dec_toks, (llama_pos) side_toks.size(), 1, true);
+        if (!llama_memory_seq_rm(mem, 1, -1, -1)) {
+            throw std::runtime_error("test_kvarn_tier_parity: seq_rm(1) failed");
+        }
+        out.l_post_side = run_seq(post_side_toks, ckpt_pos, 0, true);
+
+        // 4. Checkpoint save -> divergent continuation A -> overwrite -> restore -> divergent continuation B
+        constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED;
+        const size_t ckpt_sz = llama_state_seq_get_size_ext(ctx.get(), 0, flags);
+        std::vector<uint8_t> ckpt(ckpt_sz);
+        if (ckpt_sz == 0 || llama_state_seq_get_data_ext(ctx.get(), ckpt.data(), ckpt_sz, 0, flags) != ckpt_sz) {
+            throw std::runtime_error("test_kvarn_tier_parity: checkpoint save failed");
+        }
+        const llama_pos post_side_pos = ckpt_pos + (llama_pos) post_side_toks.size();
+        run_seq(div_a_pre, post_side_pos, 0, false);
+        out.l_div_a = run_seq(div_a_dec, post_side_pos + (llama_pos) div_a_pre.size(), 0, true);
+
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        run_seq(unrelated_toks, 0, 0, false);
+        llama_memory_seq_rm(mem, 0, -1, -1);
+
+        if (llama_state_seq_set_data_ext(ctx.get(), ckpt.data(), ckpt_sz, 0, flags) != ckpt_sz) {
+            throw std::runtime_error("test_kvarn_tier_parity: checkpoint restore failed");
+        }
+        run_seq(div_b_pre, post_side_pos, 0, false);
+        out.l_div_b = run_seq(div_b_dec, post_side_pos + (llama_pos) div_b_pre.size(), 0, true);
+
+        const auto stats = kvarn_cache->get_tier_stats();
+        out.hits      = stats.hits;
+        out.misses    = stats.misses;
+        out.evictions = stats.resident_slots;
+        return out;
+    };
+
+    const auto res_out  = run_arm(0);
+    const auto tier_out = run_arm(512);
+    fprintf(stderr, "KVarN4 Tier Stats: resident_slots_used=%llu hits=%llu misses=%llu\n",
+            (unsigned long long) tier_out.evictions,
+            (unsigned long long) tier_out.hits,
+            (unsigned long long) tier_out.misses);
+    if (tier_out.hits == 0 || tier_out.misses == 0 || tier_out.evictions == 0) {
+        throw std::runtime_error("test_kvarn_tier_parity: tiered KVarN4 did not exercise real GPU hits/misses/slots");
+    }
+
+    const auto check_phase = [&](const char * label, const std::vector<float> & a, const std::vector<float> & b) {
+        if (a.size() != b.size() || a.empty()) {
+            throw std::runtime_error(std::string("test_kvarn_tier_parity: empty/mismatched logits at ") + label);
+        }
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(b[i])) {
+                throw std::runtime_error(std::string("test_kvarn_tier_parity: non-finite logit at ") + label);
+            }
+            max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
+        }
+        const double err = nmse(a, b);
+        const auto argmax = [](const std::vector<float> & v) {
+            return std::distance(v.begin(), std::max_element(v.begin(), v.end()));
+        };
+        const bool tok_match = argmax(a) == argmax(b);
+        fprintf(stderr, "KVarN4 Tier Parity [%-12s] nmse=%.3e max_abs=%.3e tok_match=%d\n",
+                label, err, max_abs, tok_match ? 1 : 0);
+        if (err > 1.0e-5 || max_abs > 2.0e-3f || !tok_match) {
+            throw std::runtime_error(std::string("test_kvarn_tier_parity: parity failed at ") + label);
+        }
+    };
+
+    check_phase("prefill",      res_out.l_prefill,   tier_out.l_prefill);
+    check_phase("tail_rollover",res_out.l_rollover,  tier_out.l_rollover);
+    check_phase("side_call",    res_out.l_side,      tier_out.l_side);
+    check_phase("post_side",    res_out.l_post_side, tier_out.l_post_side);
+    check_phase("div_cont_A",   res_out.l_div_a,     tier_out.l_div_a);
+    check_phase("div_cont_B",   res_out.l_div_b,     tier_out.l_div_b);
+    return 0;
 }
 
 #endif // TEST_LLAMA_ARCHS_INTERNAL
@@ -3070,6 +4536,9 @@ int main(int argc, char ** argv) {
     bool test_hybrid_kvarn = false;
     bool test_qsa_tail = false;
     bool test_qsa_kv_rows = false;
+    bool test_kvarn_tier = false;
+    bool test_qsa_packed_verify = false;
+    bool test_qwen4_lw = false;
 #endif
     bool kv_shift = false;
 
@@ -3156,6 +4625,12 @@ int main(int argc, char ** argv) {
             test_qsa_tail = true;
         } else if (strcmp(argv[i], "--test-qsa-kv-rows") == 0) {
             test_qsa_kv_rows = true;
+        } else if (strcmp(argv[i], "--test-kvarn-tier") == 0) {
+            test_kvarn_tier = true;
+        } else if (strcmp(argv[i], "--test-qsa-packed-verify") == 0) {
+            test_qsa_packed_verify = true;
+        } else if (strcmp(argv[i], "--test-qwen4-layerwise") == 0) {
+            test_qwen4_lw = true;
 #endif
         } else if (strcmp(argv[i], "--rpc") == 0) {
             if (i + 1 < argc) {
@@ -3209,6 +4684,15 @@ int main(int argc, char ** argv) {
         if (test_qsa_kv_rows) {
             return test_qsa_kv_rows_e2e(seed);
         }
+        if (test_kvarn_tier) {
+            return test_kvarn_tier_parity(seed);
+        }
+        if (test_qsa_packed_verify) {
+            return test_qsa_packed_verify_oracle(seed);
+        }
+        if (test_qwen4_lw) {
+            return test_qwen4_layerwise(seed);
+        }
 #endif
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
@@ -3216,7 +4700,13 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        const int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+#ifdef TEST_LLAMA_ARCHS_INTERNAL
+        if (rc == 0 && !arch_filter.empty() && std::regex_search(llama_arch_name(LLM_ARCH_QWEN4EXP), std::regex(arch_filter))) {
+            return test_qwen4_layerwise(seed);
+        }
+#endif
+        return rc;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

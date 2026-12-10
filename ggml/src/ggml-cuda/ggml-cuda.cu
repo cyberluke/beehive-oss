@@ -56,6 +56,8 @@
 #include "ggml-cuda/scale.cuh"
 
 extern void ggml_cuda_cpy_iq4_nl_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1);
+extern bool ggml_cuda_kv_tier_drain(int device);
+extern void ggml_cuda_lightning_indexer_louver_invalidate(int device, const void * k_data);
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
@@ -3620,6 +3622,30 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (nodes_to_skip == 0 && !ggml_cuda_fusion_disabled() &&
+                        (!is_concurrent_event_active ||
+                         (i + 1 < cgraph->n_nodes &&
+                          cgraph->nodes[i + 1] != concurrent_event->join_node &&
+                          concurrent_event->stream_mapping.count(cgraph->nodes[i + 1]) > 0 &&
+                          concurrent_event->stream_mapping[cgraph->nodes[i + 1]] == cuda_ctx->curr_stream_no)) &&
+                        i + 1 < cgraph->n_nodes &&
+                        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K }, { i + 1 }) &&
+                        ggml_cuda_lightning_indexer_top_k_supported(cuda_ctx->device, cgraph->nodes[i], cgraph->nodes[i + 1])) {
+#ifndef NDEBUG
+                    const ggml_tensor * topk_node = cgraph->nodes[i + 1];
+                    assert(topk_node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                           (integrated && ggml_backend_buft_is_cuda_host(topk_node->buffer->buft)));
+                    for (int j = 0; j < GGML_MAX_SRC; j++) {
+                        if (node->src[j] != nullptr) {
+                            assert(node->src[j]->buffer);
+                            assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                                   (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                        }
+                    }
+#endif
+                    ggml_cuda_op_lightning_indexer_top_k(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1]);
+                    nodes_to_skip = 1;
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3809,6 +3835,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+            if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K }, { i + 1 }) &&
+                    ggml_cuda_lightning_indexer_top_k_supported(cuda_ctx->device, cgraph->nodes[i], cgraph->nodes[i + 1])) {
+                ggml_tensor * idx_node  = cgraph->nodes[i];
+                ggml_tensor * topk_node = cgraph->nodes[i + 1];
+                params->add_alloc_dep(params->user_data, idx_node, topk_node);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (idx_node->src[j] != nullptr) {
+                        params->add_alloc_dep(params->user_data, idx_node->src[j], topk_node);
+                    }
+                }
+                ++i;
+            }
+        }
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -5532,6 +5572,31 @@ static bool ggml_backend_cuda_greedy_ids_async(ggml_backend_t backend, const ggm
     return true;
 }
 
+static bool ggml_backend_cuda_kv_tier_drain(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return ggml_cuda_kv_tier_drain(-1);
+    }
+    if (dev->iface.get_memory != ggml_backend_cuda_device_get_memory) {
+        return false;
+    }
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_kv_tier_drain(ctx->device);
+}
+
+static void ggml_backend_cuda_louver_invalidate(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        for (int d = 0; d < ggml_backend_cuda_get_device_count(); ++d) {
+            ggml_cuda_lightning_indexer_louver_invalidate(d, nullptr);
+        }
+        return;
+    }
+    if (dev->iface.get_memory != ggml_backend_cuda_device_get_memory) {
+        return;
+    }
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    ggml_cuda_lightning_indexer_louver_invalidate(ctx->device, nullptr);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5615,6 +5680,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_pool_trim") == 0) {
         return (void *)ggml_cuda_pool_trim;
+    }
+    if (strcmp(name, "ggml_cuda_kv_tier_drain") == 0) {
+        return (void *)ggml_backend_cuda_kv_tier_drain;
+    }
+    if (strcmp(name, "ggml_cuda_louver_invalidate") == 0) {
+        return (void *)ggml_backend_cuda_louver_invalidate;
     }
     return nullptr;
 }

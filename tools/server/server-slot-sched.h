@@ -3,8 +3,12 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // Some memory layouts need a durable checkpoint even when ordinary attention
@@ -268,11 +272,33 @@ struct server_prompt_cache_state {
     }
 };
 
+struct server_prompt_cache_update_stats {
+    double acct_ms            = 0.0;
+    double evict_select_ms    = 0.0;
+    double destroy_ms         = 0.0;
+    double log_ms             = 0.0;
+    double total_ms           = 0.0;
+    double thread_cpu_ms      = 0.0;
+    size_t bytes_freed        = 0;
+    size_t entries_evicted    = 0;
+    size_t pending_free_bytes = 0;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        start_reaper();
     }
+
+    ~server_prompt_cache() {
+        stop_reaper();
+    }
+
+    server_prompt_cache(const server_prompt_cache &) = delete;
+    server_prompt_cache & operator=(const server_prompt_cache &) = delete;
+    server_prompt_cache(server_prompt_cache &&) = delete;
+    server_prompt_cache & operator=(server_prompt_cache &&) = delete;
 
     std::list<server_prompt_cache_state> states;
 
@@ -289,12 +315,25 @@ struct server_prompt_cache {
     uint64_t restore_successes = 0;
     uint64_t restore_failures = 0;
 
+    std::atomic<size_t> pending_free_bytes{0};
+
+    size_t get_pending_free_bytes() const {
+        return pending_free_bytes.load(std::memory_order_acquire);
+    }
+
+    void drain_pending_free();
+
     // Payload-only accounting: serialized target/draft/speculative bytes and
     // deduplicated shared checkpoint buffers. Container/token capacity and
     // allocator overhead are intentionally excluded.
     size_t accounted_size() const;
 
     size_t n_tokens() const;
+
+    bool has_covering_entry(
+            const server_prompt & prompt,
+            int32_t reuse_alignment = 1,
+            size_t max_short_append_tokens = 0) const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
@@ -334,9 +373,23 @@ struct server_prompt_cache {
             uint32_t native_rollback_limit = UINT32_MAX,
             const std::vector<common_adapter_lora_info> * lora_new = nullptr);
 
-    void update();
+    server_prompt_cache_update_stats update();
 
 private:
+    std::mutex reaper_mtx;
+    std::condition_variable reaper_cv;
+    std::condition_variable reaper_idle_cv;
+    std::list<server_prompt_cache_state> reaper_queue;
+    size_t reaper_queued_bytes = 0;
+    bool reaper_stop = false;
+    bool reaper_busy = false;
+    std::thread reaper_thread;
+
+    void start_reaper();
+    void stop_reaper();
+    void reaper_loop();
+    void enqueue_destroy(std::list<server_prompt_cache_state> && detached, size_t detached_bytes);
+
     server_prompt_cache_state * admit(server_prompt_cache_state && candidate);
 
     std::list<server_prompt_cache_state>::const_iterator find_better(

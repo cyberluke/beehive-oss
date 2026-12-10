@@ -148,6 +148,8 @@ public:
     ~llama_memory_hybrid_context() = default;
 
     bool next()  override;
+    bool rewind() override;
+    void set_layerwise(bool active) override;
     bool apply() override;
     void graph_compute_start() override;
     void graph_compute_finish(ggml_status status) override;

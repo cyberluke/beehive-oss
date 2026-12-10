@@ -48,6 +48,88 @@ static __device__ __forceinline__ uint64_t kvarn_index_payload(int64_t encoded) 
     return uint64_t(encoded < -1 ? -(encoded + 2) : encoded);
 }
 
+static __device__ __forceinline__ uint8_t * kvarn_tier_store_dst(
+        uint8_t * records,
+        const int32_t * tier_meta,
+        uint8_t * host_records,
+        int record_group,
+        int n_heads,
+        int head,
+        int record_bytes,
+        uint8_t ** out_host_dst) {
+    if (tier_meta == nullptr) {
+        if (out_host_dst != nullptr) {
+            *out_host_dst = nullptr;
+        }
+        return records + ((int64_t) record_group * n_heads + head) * record_bytes;
+    }
+    const int32_t n_slots = tier_meta[0];
+    const int32_t n_groups_total = tier_meta[2];
+    const int32_t slot = (record_group >= 0 && record_group < n_groups_total)
+        ? tier_meta[8 + record_group] : -1;
+    uint8_t * h_ptr = (host_records != nullptr && record_group >= 0 && record_group < n_groups_total)
+        ? (host_records + ((int64_t) record_group * n_heads + head) * record_bytes) : nullptr;
+    if (slot >= 0 && slot < n_slots) {
+        if (out_host_dst != nullptr) {
+            *out_host_dst = h_ptr;
+        }
+        return records + ((int64_t) slot * n_heads + head) * record_bytes;
+    }
+    if (out_host_dst != nullptr) {
+        *out_host_dst = nullptr;
+    }
+    return h_ptr != nullptr ? h_ptr : (records + (int64_t) head * record_bytes);
+}
+
+static __device__ __forceinline__ void kvarn_tier_mirror_record_to_host(
+        const uint8_t * src_record,
+        uint8_t * host_dst,
+        int record_bytes) {
+    if (host_dst == nullptr || src_record == nullptr) {
+        return;
+    }
+    __syncthreads();
+    if ((((uintptr_t) src_record | (uintptr_t) host_dst) & 15u) == 0u && (record_bytes & 15) == 0) {
+        const uint4 * s4 = (const uint4 *) src_record;
+        uint4 * d4 = (uint4 *) host_dst;
+        const int n4 = record_bytes / (int) sizeof(uint4);
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (int i = (int) threadIdx.x; i < record_bytes; i += (int) blockDim.x) {
+            host_dst[i] = src_record[i];
+        }
+    }
+}
+
+static __device__ __forceinline__ const uint8_t * kvarn_tier_read_src(
+        const uint8_t * records,
+        const int32_t * tier_meta,
+        const uint8_t * host_records,
+        int64_t record_group,
+        int n_heads,
+        int head,
+        int record_bytes) {
+    if (tier_meta == nullptr) {
+        return records + (record_group * n_heads + head) * record_bytes;
+    }
+    if (tier_meta[6] != 0) {
+        return nullptr;
+    }
+    const int32_t n_slots = tier_meta[0];
+    const int32_t n_groups_total = tier_meta[2];
+    const int32_t slot = (record_group >= 0 && record_group < n_groups_total)
+        ? tier_meta[8 + record_group] : -1;
+    if (slot >= 0 && slot < n_slots) {
+        return records + ((int64_t) slot * n_heads + head) * record_bytes;
+    }
+    if (host_records != nullptr && record_group >= 0 && record_group < n_groups_total) {
+        return host_records + (record_group * n_heads + head) * record_bytes;
+    }
+    return nullptr;
+}
+
 static __device__ __forceinline__ int kvarn_index_stage_slot(int64_t encoded) {
     const uint32_t packed = uint32_t(kvarn_index_payload(encoded) >> 32u);
     return packed == 0 ? -1 : int(packed - 1u);
@@ -1018,7 +1100,9 @@ static __global__ void kvarn_store_kernel_hishmem(
         int stage_groups,
         int tail_groups,
         bool eager_records,
-        const int * skip_if_workspace_valid) {
+        const int * skip_if_workspace_valid,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head = blockIdx.x;
     if (skip_if_workspace_valid != nullptr && skip_if_workspace_valid[0] != 0) {
@@ -1044,9 +1128,11 @@ static __global__ void kvarn_store_kernel_hishmem(
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
-            uint8_t * record = records + (flush_record_group * n_heads + head) * record_bytes;
+            uint8_t * host_dst = nullptr;
+            uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
             kvarn_quantize_stage(stage, record, n_heads, head, stage_base, flush_group,
                     bits, iterations, value, swa, stage_groups, tail_groups, shared, assigned_slot);
+            kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
         }
 
         shared[threadIdx.x] = current[(token * n_heads + head) * KVAR_N_DIM + threadIdx.x];
@@ -1060,9 +1146,11 @@ static __global__ void kvarn_store_kernel_hishmem(
         if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
-            uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
+            uint8_t * host_dst = nullptr;
+            uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, record_group, n_heads, head, record_bytes, &host_dst);
             kvarn_quantize_stage(stage, record, n_heads, head, stage_base, group,
                     bits, iterations, value, swa, stage_groups, tail_groups, shared, assigned_slot);
+            kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
         }
     }
 }
@@ -1086,7 +1174,9 @@ static __global__ void kvarn_store_kernel_headwide(
         int head_slices,
         bool eager_records,
         const int * skip_if_workspace_valid,
-        bool parallel_decode = false) {
+        bool parallel_decode = false,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head0 = blockIdx.x * head_slices;
     if (head0 + head_slices > n_heads) {
@@ -1139,9 +1229,11 @@ static __global__ void kvarn_store_kernel_headwide(
             const int flush_record_group = stream * groups_per_stream + flush_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
                 const int head = head0 + slice;
-                uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+                uint8_t * host_dst = nullptr;
+                uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
                 kvarn_quantize_stage(stage, record, n_heads, head, stage_base, flush_group,
                         bits, iterations, value, swa, stage_groups, tail_groups, shared, assigned_slot);
+                kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
             }
         }
 
@@ -1169,9 +1261,11 @@ static __global__ void kvarn_store_kernel_headwide(
             const int record_group = stream * groups_per_stream + record_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
                 const int head = head0 + slice;
-                uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
+                uint8_t * host_dst = nullptr;
+                uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, record_group, n_heads, head, record_bytes, &host_dst);
                 kvarn_quantize_stage(stage, record, n_heads, head, stage_base, group,
                         bits, iterations, value, swa, stage_groups, tail_groups, shared, assigned_slot);
+                kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
             }
         }
     }
@@ -1194,7 +1288,9 @@ static __global__ void kvarn_store_kernel_lowshmem(
         int stage_groups,
         int tail_groups,
         int head_slices,
-        bool eager_records) {
+        bool eager_records,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head0 = blockIdx.x * head_slices;
     if (head0 + head_slices > n_heads) {
@@ -1220,10 +1316,12 @@ static __global__ void kvarn_store_kernel_lowshmem(
             const int flush_record_group = stream * groups_per_stream + flush_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
                 const int head = head0 + slice;
-                uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+                uint8_t * host_dst = nullptr;
+                uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
                 kvarn_quantize_stage_lowshmem(
                         stage, record, n_heads, head, stage_base, flush_group, bits, iterations,
                         value, swa, stage_groups, tail_groups, shared, assigned_slot);
+                kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
             }
         }
 
@@ -1250,10 +1348,12 @@ static __global__ void kvarn_store_kernel_lowshmem(
             const int record_group = stream * groups_per_stream + record_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
                 const int head = head0 + slice;
-                uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
+                uint8_t * host_dst = nullptr;
+                uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, record_group, n_heads, head, record_bytes, &host_dst);
                 kvarn_quantize_stage_lowshmem(
                         stage, record, n_heads, head, stage_base, group, bits, iterations,
                         value, swa, stage_groups, tail_groups, shared, assigned_slot);
+                kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
             }
         }
     }
@@ -1273,7 +1373,9 @@ static __global__ void kvarn_store_direct_flush_kernel(
         bool value,
         bool swa,
         int stage_groups,
-        int tail_groups) {
+        int tail_groups,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head = blockIdx.x;
     const int token = blockIdx.y;
@@ -1299,9 +1401,11 @@ static __global__ void kvarn_store_direct_flush_kernel(
     const int stage_base = stream * KVAR_N_DIM * stage_groups;
     const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
     const int flush_record_group = stream * groups_per_stream + flush_ring;
-    uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+    uint8_t * host_dst = nullptr;
+    uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
     kvarn_quantize_stage(stage, record, n_heads, head, stage_base, flush_group,
             bits, iterations, value, swa, stage_groups, tail_groups, shared, assigned_slot);
+    kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
 }
 
 static __global__ void kvarn_store_direct_stage_kernel(
@@ -1521,7 +1625,9 @@ static __global__ void kvarn_store_workspace_flush_kernel(
         int stage_groups,
         int tail_groups,
         bool swa,
-        bool eager_records) {
+        bool eager_records,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head = blockIdx.x;
     const int active_stream = blockIdx.y / flush_candidates;
@@ -1592,8 +1698,10 @@ static __global__ void kvarn_store_workspace_flush_kernel(
         __syncthreads();
 
         const int flush_record_group = group_stream * groups_per_stream + group;
-        uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+        uint8_t * host_dst = nullptr;
+        uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
         kvarn_quantize_tile(record, bits, iterations, shared);
+        kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
         return;
     }
 
@@ -1676,8 +1784,10 @@ static __global__ void kvarn_store_workspace_flush_kernel(
     __syncthreads();
 
     const int flush_record_group = stream * groups_per_stream + (swa ? record_group % groups_per_stream : record_group);
-    uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+    uint8_t * host_dst = nullptr;
+    uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
     kvarn_quantize_tile(record, bits, iterations, shared);
+    kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
 }
 
 static __global__ void kvarn_store_workspace_commit_kernel(
@@ -1984,7 +2094,9 @@ static __global__ void kvarn_d64_store_kernel(
         int stage_groups,
         int tail_groups,
         bool eager_records,
-        const int * skip_if_workspace_valid = nullptr) {
+        const int * skip_if_workspace_valid = nullptr,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head = blockIdx.x;
     if (skip_if_workspace_valid != nullptr && skip_if_workspace_valid[0] != 0) {
@@ -2007,9 +2119,11 @@ static __global__ void kvarn_d64_store_kernel(
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
-            uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
+            uint8_t * host_dst = nullptr;
+            uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, flush_record_group, n_heads, head, record_bytes, &host_dst);
             kvarn_d64_quantize_stage(stage, record, n_heads, head, stage_base, flush_group,
                 bits, iterations, value, swa, stage_groups, tail_groups, shared);
+            kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
         }
 
         if (threadIdx.x < 64) {
@@ -2028,9 +2142,11 @@ static __global__ void kvarn_d64_store_kernel(
         if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
-            uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
+            uint8_t * host_dst = nullptr;
+            uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, record_group, n_heads, head, record_bytes, &host_dst);
             kvarn_d64_quantize_stage(stage, record, n_heads, head, stage_base, group,
                 bits, iterations, value, swa, stage_groups, tail_groups, shared, stage_slot);
+            kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
         }
     }
 }
@@ -2074,7 +2190,9 @@ static __global__ void kvarn_d64_store_workspace_flush_kernel(
         int stage_groups,
         int tail_groups,
         bool swa,
-        bool eager_records) {
+        bool eager_records,
+        const int32_t * tier_meta = nullptr,
+        uint8_t * host_records = nullptr) {
     extern __shared__ float shared[];
     const int head = (int) blockIdx.x;
     const int active_stream = (int) blockIdx.y / flush_candidates;
@@ -2167,10 +2285,12 @@ static __global__ void kvarn_d64_store_workspace_flush_kernel(
 
     const int record_ring = swa ? record_group % groups_per_stream : record_group;
     const int record_index = stream * groups_per_stream + record_ring;
-    uint8_t * record = records + ((int64_t) record_index * n_heads + head) * record_bytes;
+    uint8_t * host_dst = nullptr;
+    uint8_t * record = kvarn_tier_store_dst(records, tier_meta, host_records, record_index, n_heads, head, record_bytes, &host_dst);
     kvarn_d64_quantize_stage(stage, record, n_heads, head, stage_base, record_group,
         bits, iterations, value, swa, stage_groups, tail_groups, shared,
         source_stage_slot, true);
+    kvarn_tier_mirror_record_to_host(record, host_dst, record_bytes);
 }
 
 static __global__ void kvarn_d64_store_workspace_commit_kernel(
@@ -2239,11 +2359,516 @@ static __global__ void kvarn_d64_store_workspace_commit_kernel(
     }
 }
 
+const uint8_t * ggml_cuda_kvarn_get_dev_host_ptr(uint64_t host_addr) {
+    if (host_addr == 0) {
+        return nullptr;
+    }
+    void * host_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(host_addr));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, host_ptr) == cudaSuccess) {
+        if (attr.devicePointer != nullptr) {
+            return (const uint8_t *) attr.devicePointer;
+        }
+        void * dev_ptr = nullptr;
+        if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) == cudaSuccess && dev_ptr != nullptr) {
+            return (const uint8_t *) dev_ptr;
+        }
+    } else {
+        cudaGetLastError();
+    }
+#endif
+    return (const uint8_t *) host_ptr;
+}
+
+static __device__ __forceinline__ int32_t kvarn_tier_alloc_store_slot(
+        int32_t g,
+        int32_t batch_gen,
+        int32_t * __restrict__ tier_meta) {
+    const int32_t n_slots        = tier_meta[0];
+    const int32_t n_groups_total = tier_meta[2];
+    if (g < 0 || g >= n_groups_total || n_slots <= 0 || tier_meta[6] != 0) {
+        return -1;
+    }
+    int32_t * group_to_slot = tier_meta + 8;
+    int32_t * slot_to_group = group_to_slot + n_groups_total;
+    int32_t * slot_ref      = slot_to_group + n_slots;
+    int32_t * slot_last_gen = slot_ref + n_slots;
+    int32_t * slot_dirty    = slot_last_gen + n_slots;
+
+    const int32_t cur = group_to_slot[g];
+    if (cur >= 0 && cur < n_slots) {
+        slot_ref[cur]      = 1;
+        slot_last_gen[cur] = batch_gen;
+        slot_dirty[cur]    = 0;
+        return cur;
+    }
+
+    int32_t hand = tier_meta[1];
+    if (hand < 0 || hand >= n_slots) {
+        hand = 0;
+    }
+    int32_t chosen = -1;
+    for (int32_t pass = 0; pass < 3 && chosen < 0; ++pass) {
+        for (int32_t step = 0; step < n_slots; ++step) {
+            const int32_t s = hand;
+            hand = (hand + 1 >= n_slots) ? 0 : (hand + 1);
+            if (slot_to_group[s] < 0) {
+                chosen = s;
+                break;
+            }
+            if (pass == 0 && slot_last_gen[s] == batch_gen) {
+                continue;
+            }
+            if (slot_ref[s] == 0) {
+                chosen = s;
+                break;
+            }
+            if (pass >= 1 || slot_last_gen[s] != batch_gen) {
+                slot_ref[s] = 0;
+            }
+        }
+    }
+    if (chosen < 0) {
+        chosen = hand;
+        hand = (hand + 1 >= n_slots) ? 0 : (hand + 1);
+    }
+    const int32_t old_g = slot_to_group[chosen];
+    if (old_g >= 0 && old_g < n_groups_total) {
+        group_to_slot[old_g] = -1;
+    }
+    slot_to_group[chosen] = g;
+    group_to_slot[g]      = chosen;
+    slot_ref[chosen]      = 1;
+    slot_last_gen[chosen] = batch_gen;
+    slot_dirty[chosen]    = 0;
+    tier_meta[1]          = hand;
+    return chosen;
+}
+
+static __global__ void kvarn_tier_prepare_store_groups_kernel(
+        const int64_t * __restrict__ indices,
+        int n_tokens,
+        int groups_per_stream,
+        int tail_groups,
+        int batch_gen,
+        int32_t * __restrict__ tier_meta) {
+    if (tier_meta[6] != 0 || n_tokens <= 0) {
+        return;
+    }
+    __shared__ int32_t s_min_g[256];
+    __shared__ int32_t s_max_g[256];
+    const int tid = (int) threadIdx.x;
+    int32_t lo = groups_per_stream;
+    int32_t hi = -1;
+    for (int t = tid; t < n_tokens; t += (int) blockDim.x) {
+        const int64_t encoded = indices[t];
+        if (encoded == -1) {
+            continue;
+        }
+        const int32_t g = (int32_t) (kvarn_index_cell(encoded) / KVAR_N_DIM);
+        if (g >= 0 && g < groups_per_stream) {
+            lo = min(lo, g);
+            hi = max(hi, g);
+        }
+    }
+    s_min_g[tid] = lo;
+    s_max_g[tid] = hi;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_min_g[tid] = min(s_min_g[tid], s_min_g[tid + stride]);
+            s_max_g[tid] = max(s_max_g[tid], s_max_g[tid + stride]);
+        }
+        __syncthreads();
+    }
+    if (tid != 0 || s_max_g[0] < s_min_g[0]) {
+        return;
+    }
+    const int32_t g_lo = max(1, s_min_g[0] - tail_groups);
+    const int32_t g_hi = min(groups_per_stream - 1, s_max_g[0]);
+    if (g_hi - g_lo <= 512) {
+        for (int32_t g = g_lo; g <= g_hi; ++g) {
+            kvarn_tier_alloc_store_slot(g, batch_gen, tier_meta);
+        }
+    } else {
+        for (int t = 0; t < n_tokens; ++t) {
+            const int64_t encoded = indices[t];
+            if (encoded == -1) {
+                continue;
+            }
+            const int32_t g = (int32_t) (kvarn_index_cell(encoded) / KVAR_N_DIM);
+            if (g >= 1 && g < groups_per_stream) {
+                kvarn_tier_alloc_store_slot(g, batch_gen, tier_meta);
+            }
+            const int32_t gf = g - tail_groups;
+            if (gf >= 1 && gf < groups_per_stream) {
+                kvarn_tier_alloc_store_slot(gf, batch_gen, tier_meta);
+            }
+        }
+    }
+}
+
+static __global__ void kvarn_tier_collect_read_groups_kernel(
+        const int32_t * __restrict__ kv_rows,
+        int64_t n_kv_rows_elem,
+        const int64_t * __restrict__ indices,
+        int n_kv,
+        int groups_per_stream,
+        int tail_groups,
+        bool eager_records,
+        bool read_indirect,
+        int32_t * __restrict__ tier_meta,
+        uint32_t * __restrict__ group_bitmap,
+        int32_t * __restrict__ counts,
+        int32_t * __restrict__ hit_slots,
+        int32_t * __restrict__ miss_groups) {
+    if (tier_meta[6] != 0) {
+        return;
+    }
+    const int32_t n_slots        = tier_meta[0];
+    const int32_t n_groups_total = tier_meta[2];
+    int32_t * __restrict__ group_to_slot = tier_meta + 8;
+    int32_t * __restrict__ slot_ref      = group_to_slot + n_groups_total + n_slots;
+
+    const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n_scan = (kv_rows != nullptr) ? n_kv_rows_elem : int64_t(n_kv);
+
+    for (int64_t i = tid; i < n_scan; i += stride) {
+        int64_t abs_pos = -1;
+        if (kv_rows != nullptr) {
+            const int32_t cell = kv_rows[i];
+            if (cell < 0 || cell >= n_kv) {
+                continue;
+            }
+            if (read_indirect && indices != nullptr) {
+                const int64_t encoded = indices[cell];
+                if (encoded == -1) {
+                    continue;
+                }
+                bool explicitly_staged = false;
+                abs_pos = kvarn_read_cell(encoded, true, false, explicitly_staged);
+                if (explicitly_staged) {
+                    continue;
+                }
+            } else {
+                abs_pos = int64_t(cell);
+            }
+        } else {
+            if (read_indirect && indices != nullptr) {
+                const int64_t encoded = indices[i];
+                if (encoded == -1) {
+                    continue;
+                }
+                bool explicitly_staged = false;
+                abs_pos = kvarn_read_cell(encoded, true, false, explicitly_staged);
+                if (explicitly_staged) {
+                    continue;
+                }
+            } else {
+                abs_pos = i;
+            }
+        }
+        const int32_t g = (int32_t) (abs_pos / KVAR_N_DIM);
+        if (g <= 0 || g >= n_groups_total || g >= groups_per_stream) {
+            continue;
+        }
+        const int32_t live_group = (n_kv > 0) ? ((n_kv - 1) / KVAR_N_DIM) : 0;
+        const int32_t live_pos   = (n_kv > 0) ? ((n_kv - 1) % KVAR_N_DIM) : 0;
+        const bool in_stage = eager_records
+            ? (g == live_group && live_pos < KVAR_N_DIM - 1)
+            : (g <= live_group && g + (tail_groups - 1) >= live_group);
+        if (in_stage) {
+            continue;
+        }
+        const uint32_t bit = 1u << (g & 31);
+        const uint32_t old = atomicOr(&group_bitmap[g >> 5], bit);
+        if ((old & bit) != 0u) {
+            continue;
+        }
+        const int32_t s = group_to_slot[g];
+        if (s >= 0 && s < n_slots) {
+            slot_ref[s] = 2; // pin hit for this pass
+            const int32_t h = atomicAdd(&counts[0], 1);
+            if (h < n_groups_total) {
+                hit_slots[h] = s;
+            }
+        } else {
+            const int32_t m = atomicAdd(&counts[1], 1);
+            if (m < n_groups_total) {
+                miss_groups[m] = g;
+            }
+        }
+    }
+}
+
+static __global__ void kvarn_tier_clock_admit_groups_kernel(
+        const int32_t * __restrict__ counts,
+        const int32_t * __restrict__ hit_slots,
+        const int32_t * __restrict__ miss_groups,
+        int32_t * __restrict__ miss_slots,
+        int32_t * __restrict__ tier_meta) {
+    constexpr int MAX_ADMIT = 512;
+    __shared__ int32_t s_admit_m[MAX_ADMIT];
+    __shared__ int32_t s_admit_g[MAX_ADMIT];
+    __shared__ int32_t s_victims[MAX_ADMIT];
+    __shared__ int32_t s_need;
+    __shared__ int32_t s_vcount;
+    __shared__ int32_t s_last_step;
+
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & 31;
+    if (tid == 0) {
+        s_need      = 0;
+        s_vcount    = 0;
+        s_last_step = 0;
+    }
+    __syncthreads();
+
+    if (tier_meta[6] != 0) {
+        return;
+    }
+    const int32_t n_slots        = tier_meta[0];
+    const int32_t n_groups_total = tier_meta[2];
+    int32_t * __restrict__ group_to_slot = tier_meta + 8;
+    int32_t * __restrict__ slot_to_group = group_to_slot + n_groups_total;
+    int32_t * __restrict__ slot_ref      = slot_to_group + n_slots;
+
+    const int32_t n_hits_raw   = counts[0];
+    const int32_t n_misses_raw = counts[1];
+    const int32_t n_hits       = n_hits_raw < n_groups_total ? n_hits_raw : n_groups_total;
+    const int32_t n_misses     = n_misses_raw < n_groups_total ? n_misses_raw : n_groups_total;
+    const int32_t half_slots   = n_slots / 2;
+    const int32_t max_admit    = (half_slots < MAX_ADMIT ? half_slots : MAX_ADMIT);
+    const int32_t n_cand       = n_misses < max_admit ? n_misses : max_admit;
+
+    for (int32_t m = tid; m < n_misses; m += (int32_t) blockDim.x) {
+        miss_slots[m] = -1;
+        if (m >= n_cand) {
+            continue;
+        }
+        const int32_t g = miss_groups[m];
+        if (g <= 0 || g >= n_groups_total || group_to_slot[g] >= 0) {
+            continue;
+        }
+        const int32_t idx = atomicAdd(&s_need, 1);
+        if (idx < max_admit) {
+            s_admit_m[idx] = m;
+            s_admit_g[idx] = g;
+        }
+    }
+    __syncthreads();
+
+    const int32_t n_need = s_need < max_admit ? s_need : max_admit;
+    int32_t hand = tier_meta[1];
+    if (hand < 0 || hand >= n_slots) {
+        hand = 0;
+    }
+    if (n_need > 0 && n_slots > 0) {
+        const int32_t step_span = n_slots < (int32_t) blockDim.x ? n_slots : (int32_t) blockDim.x;
+        const int32_t max_steps = 2 * n_slots;
+        for (int32_t base = 0; base < max_steps && s_vcount < n_need; base += step_span) {
+            const int32_t step = base + tid;
+            const bool active  = (tid < step_span && step < max_steps);
+            int32_t s = -1;
+            bool is_free = false;
+            if (active) {
+                s = (int32_t) (((int64_t) hand + (int64_t) step) % n_slots);
+                const int32_t r = slot_ref[s];
+                if (r == 0) {
+                    is_free = true;
+                } else if (r == 1) {
+                    slot_ref[s] = 0;
+                }
+            }
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, is_free);
+            const int warp_cnt  = __popc(mask);
+            int warp_base = 0;
+            if (lane == 0 && warp_cnt > 0) {
+                warp_base = atomicAdd(&s_vcount, warp_cnt);
+            }
+            warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 0);
+            if (is_free) {
+                const int lane_rank = __popc(mask & ((1u << (tid & 31)) - 1u));
+                const int out_idx = warp_base + lane_rank;
+                if (out_idx < n_need) {
+                    s_victims[out_idx] = s;
+                    slot_ref[s] = 3; // claimed in this CLOCK sweep; avoid duplicate pick if step >= n_slots
+                    atomicMax(&s_last_step, step + 1);
+                }
+            }
+            __syncthreads();
+        }
+
+        const int32_t n_assigned = s_vcount < n_need ? s_vcount : n_need;
+        for (int32_t k = tid; k < n_assigned; k += (int32_t) blockDim.x) {
+            const int32_t s     = s_victims[k];
+            const int32_t old_g = slot_to_group[s];
+            if (old_g >= 0 && old_g < n_groups_total) {
+                group_to_slot[old_g] = -1;
+            }
+        }
+        __syncthreads();
+
+        for (int32_t k = tid; k < n_assigned; k += (int32_t) blockDim.x) {
+            const int32_t s = s_victims[k];
+            const int32_t m = s_admit_m[k];
+            const int32_t g = s_admit_g[k];
+            slot_to_group[s] = g;
+            group_to_slot[g] = s;
+            slot_ref[s]      = 1;
+            miss_slots[m]    = s;
+        }
+        if (tid == 0) {
+            const int32_t adv = (s_last_step > 0) ? s_last_step : (n_slots < max_steps ? n_slots : max_steps);
+            tier_meta[1] = (int32_t) (((int64_t) hand + (int64_t) adv) % n_slots);
+            atomicAdd(&tier_meta[3], n_hits);
+            atomicAdd(&tier_meta[4], n_misses);
+        }
+    } else if (tid == 0) {
+        atomicAdd(&tier_meta[3], n_hits);
+        atomicAdd(&tier_meta[4], n_misses);
+    }
+    __syncthreads();
+
+    for (int32_t h = tid; h < n_hits; h += (int32_t) blockDim.x) {
+        const int32_t s = hit_slots[h];
+        if (s >= 0 && s < n_slots) {
+            slot_ref[s] = 1;
+        }
+    }
+}
+
+static __global__ void kvarn_tier_copy_admitted_groups_kernel(
+        const int32_t * __restrict__ counts,
+        const int32_t * __restrict__ miss_groups,
+        const int32_t * __restrict__ miss_slots,
+        const uint8_t * __restrict__ host_records,
+        uint8_t * __restrict__ res_records,
+        int n_heads,
+        int n_groups_total,
+        int n_slots,
+        int record_bytes,
+        int max_admit_cap) {
+    const int32_t n_misses_raw = counts[1];
+    const int32_t n_misses     = n_misses_raw < n_groups_total ? n_misses_raw : n_groups_total;
+    const int32_t n_limit      = n_misses < max_admit_cap ? n_misses : max_admit_cap;
+    const int head = (int) blockIdx.x;
+    if (head >= n_heads) {
+        return;
+    }
+    for (int32_t m = (int32_t) blockIdx.y; m < n_limit; m += (int32_t) gridDim.y) {
+        const int32_t g = miss_groups[m];
+        const int32_t s = miss_slots[m];
+        if (s < 0 || s >= n_slots || g < 0 || g >= n_groups_total) {
+            continue;
+        }
+        const uint8_t * src = host_records + ((int64_t) g * n_heads + head) * record_bytes;
+        uint8_t * dst       = res_records  + ((int64_t) s * n_heads + head) * record_bytes;
+        if ((((uintptr_t) src | (uintptr_t) dst) & 15u) == 0u && (record_bytes & 15) == 0) {
+            const uint4 * s4 = (const uint4 *) src;
+            uint4 * d4 = (uint4 *) dst;
+            const int n4 = record_bytes / (int) sizeof(uint4);
+            for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (int i = (int) threadIdx.x; i < record_bytes; i += (int) blockDim.x) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+void ggml_cuda_kvarn_tier_admit_read(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * tier_meta_tensor,
+        ggml_tensor * records_tensor,
+        uint64_t host_records_addr,
+        const ggml_tensor * kv_rows_tensor,
+        const ggml_tensor * indices_tensor,
+        int n_kv,
+        int n_heads,
+        int record_bytes,
+        int groups_per_stream,
+        int stage_groups,
+        int tail_groups,
+        bool swa,
+        bool eager_records,
+        bool read_indirect) {
+    GGML_UNUSED(stage_groups);
+    if (tier_meta_tensor == nullptr || records_tensor == nullptr || host_records_addr == 0 || swa || groups_per_stream <= 0) {
+        return;
+    }
+    const uint8_t * dev_host = ggml_cuda_kvarn_get_dev_host_ptr(host_records_addr);
+    if (dev_host == nullptr) {
+        return;
+    }
+    const int32_t n_slots = (int32_t) records_tensor->ne[2];
+    const int32_t n_groups_total = groups_per_stream;
+    if (n_slots <= 0 || n_slots >= n_groups_total || n_kv <= 0) {
+        return;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const size_t bitmap_words = size_t((n_groups_total + 31) / 32);
+    ggml_cuda_pool_alloc<uint32_t> d_bitmap(ctx.pool(), bitmap_words);
+    ggml_cuda_pool_alloc<int32_t>  d_counts(ctx.pool(), 4);
+    ggml_cuda_pool_alloc<int32_t>  d_hit_slots(ctx.pool(), size_t(n_groups_total));
+    ggml_cuda_pool_alloc<int32_t>  d_miss_groups(ctx.pool(), size_t(n_groups_total));
+    ggml_cuda_pool_alloc<int32_t>  d_miss_slots(ctx.pool(), size_t(n_groups_total));
+
+    CUDA_CHECK(cudaMemsetAsync(d_bitmap.get(), 0, bitmap_words * sizeof(uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(d_counts.get(), 0, 4 * sizeof(int32_t), stream));
+
+    const int64_t n_scan = kv_rows_tensor != nullptr ? ggml_nelements(kv_rows_tensor) : int64_t(n_kv);
+    const int collect_blocks = (int) std::max<int64_t>(1, std::min<int64_t>(256, (n_scan + 255) / 256));
+    kvarn_tier_collect_read_groups_kernel<<<collect_blocks, 256, 0, stream>>>(
+        kv_rows_tensor ? (const int32_t *) kv_rows_tensor->data : nullptr,
+        kv_rows_tensor ? ggml_nelements(kv_rows_tensor) : 0,
+        indices_tensor ? (const int64_t *) indices_tensor->data : nullptr,
+        n_kv,
+        groups_per_stream,
+        tail_groups,
+        eager_records,
+        read_indirect,
+        (int32_t *) tier_meta_tensor->data,
+        d_bitmap.get(),
+        d_counts.get(),
+        d_hit_slots.get(),
+        d_miss_groups.get());
+
+    kvarn_tier_clock_admit_groups_kernel<<<1, 256, 0, stream>>>(
+        d_counts.get(),
+        d_hit_slots.get(),
+        d_miss_groups.get(),
+        d_miss_slots.get(),
+        (int32_t *) tier_meta_tensor->data);
+
+    const int max_admit_cap = std::min<int>(512, n_slots / 2);
+    if (max_admit_cap > 0) {
+        const dim3 copy_blocks(n_heads, std::min<int>(128, max_admit_cap), 1);
+        kvarn_tier_copy_admitted_groups_kernel<<<copy_blocks, 256, 0, stream>>>(
+            d_counts.get(),
+            d_miss_groups.get(),
+            d_miss_slots.get(),
+            dev_host,
+            (uint8_t *) records_tensor->data,
+            n_heads,
+            n_groups_total,
+            n_slots,
+            record_bytes,
+            max_admit_cap);
+    }
+}
+
 void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * current = dst->src[0];
     const ggml_tensor * indices = dst->src[1];
     ggml_tensor * stage = dst->src[2];
     ggml_tensor * records = dst->src[3];
+    ggml_tensor * tier_meta_tensor = dst->src[4];
     GGML_ASSERT(ggml_is_contiguous(current));
     GGML_ASSERT(ggml_is_contiguous(indices));
     GGML_ASSERT(ggml_is_contiguous(stage));
@@ -2278,7 +2903,22 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int n_stream = (int) (stage->ne[2] / (KVAR_N_DIM * stage_groups));
     GGML_ASSERT(n_stream > 0);
     GGML_ASSERT(records->ne[2] % n_stream == 0);
-    const int groups_per_stream = (int) (records->ne[2] / n_stream);
+
+    int32_t * tier_meta_ptr = nullptr;
+    uint8_t * host_records_ptr = nullptr;
+    int groups_per_stream = (int) (records->ne[2] / n_stream);
+    int tier_batch_gen = 0;
+    if (tier_meta_tensor != nullptr && !swa && n_stream == 1) {
+        tier_meta_ptr = (int32_t *) tier_meta_tensor->data;
+        uint64_t host_addr = 0;
+        std::memcpy(&host_addr, &dst->op_params[10], sizeof(host_addr));
+        host_records_ptr = const_cast<uint8_t *>(ggml_cuda_kvarn_get_dev_host_ptr(host_addr));
+        const int total_groups_param = ggml_get_op_params_i32(dst, 12);
+        if (total_groups_param > 0) {
+            groups_per_stream = total_groups_param;
+        }
+        tier_batch_gen = ggml_get_op_params_i32(dst, 13);
+    }
     size_t smpbo = ggml_cuda_info().devices[ctx.device].smpbo;
     if (std::getenv("GGML_KVARN_TEST_FORCE_LOWSHMEM") != nullptr) {
         smpbo = std::min(smpbo, (size_t) KVAR_N_LOWSHMEM_BYTES);
@@ -2291,6 +2931,16 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(n_heads % head_slices == 0);
     const int n_tokens = (int) current->ne[2];
     const size_t staged_bytes = (size_t) current->ne[0] * (size_t) current->ne[1] * (size_t) current->ne[2] * sizeof(half);
+
+    if (tier_meta_ptr != nullptr && n_tokens > 0) {
+        kvarn_tier_prepare_store_groups_kernel<<<1, 256, 0, stream>>>(
+            (const int64_t *) indices->data,
+            n_tokens,
+            groups_per_stream,
+            tail_groups,
+            tier_batch_gen,
+            tier_meta_ptr);
+    }
 
     if (record_dim == 64) {
         const bool d64_hint_well_formed =
@@ -2362,7 +3012,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     stage_groups,
                     tail_groups,
                     swa,
-                    eager_records);
+                    eager_records,
+                    tier_meta_ptr,
+                    host_records_ptr);
             const dim3 commit_blocks(
                 n_heads,
                 d64_active_streams * stage_groups,
@@ -2398,7 +3050,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 stage_groups,
                 tail_groups,
                 eager_records,
-                workspace_valid.get());
+                workspace_valid.get(),
+                tier_meta_ptr,
+                host_records_ptr);
         } else {
             kvarn_d64_store_kernel<<<n_heads, 128, KVAR_N_D64_SHARED_BYTES, stream>>>(
                 (const float *) current->data,
@@ -2416,7 +3070,10 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 swa,
                 stage_groups,
                 tail_groups,
-                eager_records);
+                eager_records,
+                nullptr,
+                tier_meta_ptr,
+                host_records_ptr);
         }
         kvarn_prof_end(prof, stream);
         return;
@@ -2531,7 +3188,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             stage_groups,
             tail_groups,
             swa,
-            eager_records);
+            eager_records,
+            tier_meta_ptr,
+            host_records_ptr);
         dim3 blocks_commit(n_heads, active_streams * KVAR_N_DIM * stage_groups, 1);
         kvarn_store_workspace_commit_kernel<<<blocks_commit, KVAR_N_DIM, 0, stream>>>(
             (const int64_t *) indices->data,
@@ -2564,7 +3223,10 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             tail_groups,
             head_slices,
             eager_records,
-            workspace_valid.get());
+            workspace_valid.get(),
+            false,
+            tier_meta_ptr,
+            host_records_ptr);
         kvarn_prof_end(prof, stream);
         return;
     }
@@ -2604,7 +3266,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             head_slices,
             eager_records,
             nullptr,
-            parallel_decode);
+            parallel_decode,
+            tier_meta_ptr,
+            host_records_ptr);
         kvarn_prof_end(prof, stream);
         return;
     }
@@ -2671,7 +3335,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             stage_groups,
             tail_groups,
             swa,
-            eager_records);
+            eager_records,
+            tier_meta_ptr,
+            host_records_ptr);
         dim3 blocks_commit(n_heads, active_streams * KVAR_N_DIM * stage_groups, 1);
         kvarn_store_workspace_commit_kernel<<<blocks_commit, KVAR_N_DIM, 0, stream>>>(
             (const int64_t *) indices->data,
@@ -2703,7 +3369,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             stage_groups,
             tail_groups,
             eager_records,
-            workspace_valid.get());
+            workspace_valid.get(),
+            tier_meta_ptr,
+            host_records_ptr);
         kvarn_prof_end(prof, stream);
         return;
     }
@@ -2737,7 +3405,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             value,
             swa,
             stage_groups,
-            tail_groups);
+            tail_groups,
+            tier_meta_ptr,
+            host_records_ptr);
         dim3 blocks_stage(n_heads, (n_tokens + KVAR_N_STAGE_CHUNK - 1) / KVAR_N_STAGE_CHUNK, 1);
         kvarn_store_direct_stage_kernel<<<blocks_stage, KVAR_N_DIM * KVAR_N_STAGE_CHUNK, 0, stream>>>(
             (const float *) current->data,
@@ -2788,7 +3458,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             stage_groups,
             tail_groups,
             eager_records,
-            nullptr);
+            nullptr,
+            tier_meta_ptr,
+            host_records_ptr);
         kvarn_prof_end(prof, stream);
     } else {
         g_kvarn_store_low_shared_store.fetch_add(1, std::memory_order_relaxed);
@@ -2811,7 +3483,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             stage_groups,
             tail_groups,
             head_slices,
-            eager_records);
+            eager_records,
+            tier_meta_ptr,
+            host_records_ptr);
         kvarn_prof_end(prof, stream);
     }
 }
@@ -2939,7 +3613,9 @@ static __global__ void kvarn_d64_materialize_group_kernel(
         bool emit_rotated,
         int stage_groups,
         int tail_groups,
-        bool eager_records) {
+        bool eager_records,
+        const int32_t * tier_meta = nullptr,
+        const uint8_t * host_records = nullptr) {
     const int group = (int) blockIdx.x;
     const int head = (int) blockIdx.y;
     const int out_stream = (int) blockIdx.z;
@@ -2965,7 +3641,12 @@ static __global__ void kvarn_d64_materialize_group_kernel(
     const int64_t stage_base = int64_t(stream) * KVAR_N_DIM * stage_groups;
     const int stage_slot = group == 0 ? 0 : 1 + ((group - 1) % tail_groups);
     const int64_t record_group = int64_t(stream) * groups_per_stream + group;
-    const uint8_t * record = records + (record_group * n_heads + head) * record_bytes;
+    const uint8_t * record = from_record
+        ? kvarn_tier_read_src(records, tier_meta, host_records, record_group, n_heads, head, record_bytes)
+        : nullptr;
+    if (from_record && record == nullptr) {
+        from_record = false;
+    }
 
     constexpr int TOKENS_PER_BATCH = 4;
     __shared__ __align__(16) uint8_t record_sh[KVAR_N_D64_MAX_RECORD_BYTES];
@@ -3028,7 +3709,9 @@ static __global__ void kvarn_materialize_kernel(
         int stage_groups,
         int tail_groups,
         bool eager_records,
-        bool read_indirect) {
+        bool read_indirect,
+        const int32_t * tier_meta = nullptr,
+        const uint8_t * host_records = nullptr) {
     const int cell = blockIdx.x;
     const int logical_head = blockIdx.y;
     const int out_stream = blockIdx.z;
@@ -3095,8 +3778,10 @@ static __global__ void kvarn_materialize_kernel(
             if (from_stage) {
                 values[slice] = __half2float(stage[(stage_pos * n_heads + h) * RECORD_DIM + dim]);
             } else if (from_record) {
-                const uint8_t * record = records + (record_group * n_heads + h) * record_bytes;
-                values[slice] = kvarn_materialize_record_value<RECORD_DIM>(record, bits, value, int(pos), dim);
+                const uint8_t * record = kvarn_tier_read_src(records, tier_meta, host_records, record_group, n_heads, h, record_bytes);
+                if (record != nullptr) {
+                    values[slice] = kvarn_materialize_record_value<RECORD_DIM>(record, bits, value, int(pos), dim);
+                }
             }
         }
     }
@@ -3152,10 +3837,29 @@ void ggml_cuda_op_kvarn_materialize(ggml_backend_cuda_context & ctx, ggml_tensor
         size_t(2 * record_rows + record_cols) * sizeof(half);
     GGML_ASSERT(records->ne[0] == (int64_t) expected_record_bytes);
     const int n_total_stream = int(stage->ne[2] / (KVAR_N_DIM * stage_groups));
-    const int groups_per_stream = int(records->ne[2] / n_total_stream);
+    const ggml_tensor * tier_meta_tensor = dst->src[4];
+    const int32_t * tier_meta_ptr = nullptr;
+    const uint8_t * host_records_ptr = nullptr;
+    uint64_t host_records_addr = 0;
+    int groups_per_stream = int(records->ne[2] / n_total_stream);
+    if (tier_meta_tensor != nullptr && !swa && n_total_stream == 1) {
+        tier_meta_ptr = (const int32_t *) tier_meta_tensor->data;
+        std::memcpy(&host_records_addr, &dst->op_params[12], sizeof(host_records_addr));
+        host_records_ptr = ggml_cuda_kvarn_get_dev_host_ptr(host_records_addr);
+        const int total_groups_param = ggml_get_op_params_i32(dst, 14);
+        if (total_groups_param > 0) {
+            groups_per_stream = total_groups_param;
+        }
+    }
     const int n_heads = int(dst->ne[1]);
     const int n_kv = int(dst->ne[2]);
     GGML_ASSERT(n_heads % head_slices == 0 && stream_start + n_stream <= n_total_stream);
+    if (tier_meta_ptr != nullptr && host_records_ptr != nullptr) {
+        ggml_cuda_kvarn_tier_admit_read(
+            ctx, tier_meta_tensor, const_cast<ggml_tensor *>(records), host_records_addr,
+            nullptr, indices, n_kv, n_heads, int(records->ne[0]), groups_per_stream,
+            stage_groups, tail_groups, swa, eager_records, read_indirect);
+    }
     ggml_cuda_pool_alloc<int64_t> live(ctx.pool(), size_t(2 * n_stream));
     cudaStream_t stream = ctx.stream();
     kvarn_materialize_live_kernel<<<n_stream, 256, 0, stream>>>(
@@ -3167,7 +3871,8 @@ void ggml_cuda_op_kvarn_materialize(ggml_backend_cuda_context & ctx, ggml_tensor
         kvarn_d64_materialize_group_kernel<BITS, VALUE><<<blocks, 256, 0, stream>>>( \
             (const uint8_t *) records->data, (const half *) stage->data, live.get(), \
             (half *) dst->data, n_heads, n_kv, stream_start, n_stream, groups_per_stream, \
-            int(records->ne[0]), emit_rotated, stage_groups, tail_groups, eager_records)
+            int(records->ne[0]), emit_rotated, stage_groups, tail_groups, eager_records, \
+            tier_meta_ptr, host_records_ptr)
         if (value) {
             switch (bits) {
                 case 2: GGML_CUDA_KVARN_D64_MATERIALIZE(2, true); break;
@@ -3199,7 +3904,8 @@ void ggml_cuda_op_kvarn_materialize(ggml_backend_cuda_context & ctx, ggml_tensor
         (const uint8_t *) records->data, (const half *) stage->data, (const int64_t *) indices->data, \
         live.get(), (half *) dst->data, n_heads, n_kv, stream_start, n_stream, \
         groups_per_stream, int(records->ne[0]), bits, value, emit_rotated, swa, \
-        head_slices, stage_groups, tail_groups, eager_records, read_indirect)
+        head_slices, stage_groups, tail_groups, eager_records, read_indirect, \
+        tier_meta_ptr, host_records_ptr)
     if (record_dim == 64) {
         GGML_CUDA_KVARN_MATERIALIZE(64);
     } else {

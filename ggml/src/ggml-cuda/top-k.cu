@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "lightning-indexer.cuh"
 #if defined(GGML_USE_HIP)
 #include <hip/hip_version.h>
 #endif
@@ -2000,8 +2001,195 @@ static void top_k_split_decode_12bit_cuda(
         src, dst, states_alloc.get(), ckey_alloc.get(), cidx_alloc.get(), ncols, k);
 }
 
+static __global__ void __launch_bounds__(TOPK12_T, 2) top_k_candidates_12bit_kernel(
+        const float * __restrict__ cand_scores,
+        const int   * __restrict__ cand_cols,
+        const int   * __restrict__ cand_counts,
+        const float * __restrict__ tau,
+        int         * __restrict__ dst,
+        int         * __restrict__ need_fallback,
+        int cand_cap,
+        int n_batch_chunk,
+        int k,
+        size_t dst_nb1,
+        size_t dst_nb3) {
+    const int row  = blockIdx.x;
+    const int t    = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+
+    const int n_cand = cand_counts[row];
+    if ((tau != nullptr && tau[row] == -INFINITY) || n_cand > cand_cap || n_cand < k) {
+        if (t == 0) {
+            need_fallback[row] = 1;
+        }
+        return;
+    }
+
+    const int i_batch  = row % n_batch_chunk;
+    const int i_stream = row / n_batch_chunk;
+    const float * __restrict__ r_scores = cand_scores + (size_t) row * cand_cap;
+    const int   * __restrict__ r_cols   = cand_cols   + (size_t) row * cand_cap;
+    int         * __restrict__ row_dst  = (int *) ((char *) dst + (size_t) i_batch * dst_nb1 + (size_t) i_stream * dst_nb3);
+
+    __shared__ __align__(16) Topk12Smem U;
+    __shared__ int s_win[TOPK12_MAX_WIN];
+    __shared__ int s_h2[256];
+    __shared__ int s_wscan[TOPK12_WARPS];
+    __shared__ int s_scalars[8];
+
+    for (int i = t; i < TOPK12_BINS; i += TOPK12_T) {
+        U.hist[i] = 0;
+    }
+    __syncthreads();
+
+    for (int i = t; i < n_cand; i += TOPK12_T) {
+        atomicAdd(&U.hist[top_k_float_to_ordered(r_scores[i]) >> 20], 1);
+    }
+    __syncthreads();
+
+    int local = 0;
+    const int base_desc = (TOPK12_BINS - 1) - 8 * t;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        local += U.hist[base_desc - j];
+    }
+    int x = local;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, x, o);
+        if (lane >= o) {
+            x += y;
+        }
+    }
+    if (lane == 31) {
+        s_wscan[warp] = x;
+    }
+    __syncthreads();
+
+    int prev = 0;
+#pragma unroll
+    for (int w2 = 0; w2 < TOPK12_WARPS; ++w2) {
+        if (w2 < warp) {
+            prev += s_wscan[w2];
+        }
+    }
+    const int before_t = prev + x - local;
+    const int after_t  = prev + x;
+    if (before_t < k && (after_t >= k || t == TOPK12_T - 1)) {
+        int cum = before_t;
+        int found = base_desc - 7;
+        int found_before = cum;
+        int found_cnt = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int bin = base_desc - j;
+            const int cnt = U.hist[bin];
+            if (cum + cnt >= k) {
+                found = bin;
+                found_before = cum;
+                found_cnt = cnt;
+                break;
+            }
+            cum += cnt;
+        }
+        s_scalars[0] = found;
+        s_scalars[1] = found_before;
+        s_scalars[2] = found_cnt;
+    }
+    __syncthreads();
+
+    const uint32_t d0     = (uint32_t) s_scalars[0];
+    const int      above0 = s_scalars[1];
+    const int      eq0    = s_scalars[2];
+
+    if (eq0 > TOPK12_MAX_CAND) {
+        if (t == 0) {
+            need_fallback[row] = 1;
+        }
+        return;
+    }
+
+    if (t == 0) {
+        s_scalars[3] = 0; // s_n_win
+        s_scalars[4] = 0; // s_n_cand
+    }
+    __syncthreads();
+
+    for (int i = t; i < n_cand; i += TOPK12_T) {
+        const uint32_t ord = top_k_float_to_ordered(r_scores[i]);
+        const uint32_t hi  = ord >> 20;
+        const int      col = r_cols[i];
+        if (hi > d0) {
+            const int p = atomicAdd(&s_scalars[3], 1);
+            if (p < TOPK12_MAX_WIN) {
+                s_win[p] = col;
+            }
+        } else if (hi == d0) {
+            const int p = atomicAdd(&s_scalars[4], 1);
+            if (p < TOPK12_MAX_CAND) {
+                U.c.ckey[p] = ord;
+                U.c.cidx[p] = col;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_win     = s_scalars[3];
+    const int n_cand_d0 = s_scalars[4];
+    if (n_win > TOPK12_MAX_WIN || n_cand_d0 > TOPK12_MAX_CAND) {
+        if (t == 0) {
+            need_fallback[row] = 1;
+        }
+        return;
+    }
+
+    topk12_resolve_smem_cands(U, s_win, s_h2, s_wscan, s_scalars, row_dst, k, d0, above0, n_cand_d0, n_win);
+    if (t == 0) {
+        need_fallback[row] = 0;
+    }
+}
+
 } // namespace
 #endif // !defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP)
+static __global__ void top_k_candidates_hip_fallback_kernel(int * need_fallback, int nrows) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < nrows) {
+        need_fallback[row] = 1;
+    }
+}
+#endif
+
+void ggml_cuda_top_k_candidates_f32(
+        const float * cand_scores,
+        const int   * cand_cols,
+        const int   * cand_counts,
+        const float * tau,
+        int         * dst,
+        int         * need_fallback,
+        int           cand_cap,
+        int           nrows,
+        int           n_batch_chunk,
+        int           k,
+        size_t        dst_nb1,
+        size_t        dst_nb3,
+        cudaStream_t  stream) {
+    if (nrows <= 0) {
+        return;
+    }
+#if !defined(GGML_USE_HIP)
+    GGML_ASSERT(k > 0 && k <= TOPK12_MAX_WIN);
+    top_k_candidates_12bit_kernel<<<(uint32_t) nrows, TOPK12_T, 0, stream>>>(
+        cand_scores, cand_cols, cand_counts, tau, dst, need_fallback,
+        cand_cap, n_batch_chunk, k, dst_nb1, dst_nb3);
+#else
+    GGML_UNUSED_VARS(cand_scores, cand_cols, cand_counts, tau, dst, cand_cap, n_batch_chunk, k, dst_nb1, dst_nb3);
+    const int blocks = (nrows + 255) / 256;
+    top_k_candidates_hip_fallback_kernel<<<blocks, 256, 0, stream>>>(need_fallback, nrows);
+#endif
+}
 
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
@@ -2019,6 +2207,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
+#if !defined(GGML_USE_HIP)
+    // Prefer deterministic 12-bit CTA top-k for k > 1 so cross-tile ties resolve by ascending column index.
+    if (ncols > 1024 && k > 1 && k <= 2048) {
+        if (nrows >= 16 || ncols <= 262144) {
+            top_k_single_cta_12bit_cuda(src0_d, dst_d, ncols, nrows, k, stream);
+        } else {
+            top_k_split_decode_12bit_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        }
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
+
     if (ggml_cuda_top_k_tiled(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
@@ -2031,7 +2231,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #endif
 
 #if !defined(GGML_USE_HIP)
-    if (ncols > 1024 && k > 0 && k <= 2048) {
+    if (ncols > 1024 && k == 1) {
         if (nrows >= 16 || ncols <= 262144) {
             top_k_single_cta_12bit_cuda(src0_d, dst_d, ncols, nrows, k, stream);
         } else {

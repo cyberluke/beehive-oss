@@ -1599,6 +1599,17 @@ bool llama_memory_recurrent_context::next() {
     return true;
 }
 
+bool llama_memory_recurrent_context::rewind() {
+    if (ubatches.empty() || snapshots.size() < i_next) {
+        return false;
+    }
+
+    i_next = 0;
+    replay = true;
+
+    return true;
+}
+
 bool llama_memory_recurrent_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
@@ -1610,9 +1621,34 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
-    mem->find_slot(ubatches[i_next]);
+    if (replay) {
+        GGML_ASSERT(i_next < snapshots.size());
+        const auto & snap = snapshots[i_next];
+        mem->cells  = snap.cells;
+        mem->rs_idx = snap.rs_idx;
+        mem->head   = snap.head;
+        mem->n      = snap.n;
+        mem->used   = snap.used;
+        mem->rs_z   = snap.rs_z;
+        return true;
+    }
 
-    return true;
+    const bool res = mem->find_slot(ubatches[i_next]);
+    if (res && lw_active) {
+        if (snapshots.size() <= i_next) {
+            snapshots.resize(i_next + 1);
+        }
+        snapshots[i_next] = {
+            mem->cells,
+            mem->rs_idx,
+            mem->head,
+            mem->n,
+            mem->used,
+            mem->rs_z,
+        };
+    }
+
+    return res;
 }
 
 llama_memory_status llama_memory_recurrent_context::get_status() const {

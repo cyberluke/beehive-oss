@@ -16,6 +16,19 @@
 #include <stdexcept>
 #include <type_traits>
 
+static void invalidate_cuda_louver_cache() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) {
+        return;
+    }
+    using louver_invalidate_t = void (*)(ggml_backend_dev_t);
+    const auto fn = reinterpret_cast<louver_invalidate_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_cuda_louver_invalidate"));
+    if (fn) {
+        fn(nullptr);
+    }
+}
+
 static ggml_type resolve_mem_idx_pooled_type(const llama_hparams & hp, ggml_type type_k) {
     if (const char * env = std::getenv("BEEHIVE_MEM_IDX_TYPE")) {
         if (std::strcmp(env, "f16") == 0) {
@@ -286,6 +299,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+        invalidate_cuda_louver_cache();
     }
     if (use_raw_ring()) {
         std::fill(cell_to_raw_slot.begin(), cell_to_raw_slot.end(), -1);
@@ -351,6 +365,7 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
             return false;
         }
         mem_idx_stale_set(seq_id, stale);
+        invalidate_cuda_louver_cache();
     }
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
@@ -381,6 +396,7 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
 
     if (mem_idx) {
         mem_idx->seq_keep(seq_id);
+        invalidate_cuda_louver_cache();
         if (use_raw_ring()) {
             if (kpool_lay) {
                 for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -404,6 +420,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
         const llama_pos stale = mem_idx_stale_pos(seq_id, shift < 0 ? p0 + shift : p0);
         mem_idx->seq_add(seq_id, p0, p1, shift);
         mem_idx_stale_set(seq_id, stale);
+        invalidate_cuda_louver_cache();
     }
 }
 
@@ -413,6 +430,7 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     if (mem_idx) {
         mem_idx->seq_div(seq_id, p0, p1, d);
         mem_idx_stale_set(seq_id, 0);
+        invalidate_cuda_louver_cache();
     }
 }
 
@@ -524,6 +542,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     get_mem_recr()->state_read(io, seq_id, flags);
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 && mem_idx) {
         mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+        invalidate_cuda_louver_cache();
         if (use_raw_ring()) {
             struct raw_restore_item {
                 llama_seq_id seq_id;
@@ -637,11 +656,16 @@ void llama_memory_hybrid_idx::init_raw_ring(
 
     raw_keep_per_seq = kpool + n_rs_seq + 32u;
     const uint32_t min_ring = std::max<uint32_t>(512u, n_ubatch * 2u + std::max<uint32_t>(1u, n_seq_max) * raw_keep_per_seq);
-    raw_ring_size = (uint32_t) std::min<uint64_t>(total_cells, GGML_PAD(min_ring, 64u));
+    // Reserve +1 for slot 0 (fallback row) so small contexts where total_cells <= min_ring still have ring_cap >= total_cells.
+    raw_ring_size = (uint32_t) std::min<uint64_t>(total_cells + 1u, GGML_PAD(min_ring, 64u));
 
-    const ggml_type raw_type = (type_k == GGML_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
-    const uint32_t  idx_dim  = model.hparams.indexer_head_size;
-    const uint32_t  n_layer  = (uint32_t) model.layers.size();
+    const ggml_type raw_type_cfg = (type_k == GGML_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    const uint32_t  idx_dim      = model.hparams.indexer_head_size;
+    const uint32_t  n_layer      = (uint32_t) model.layers.size();
+
+    raw_type    = raw_type_cfg;
+    raw_idx_dim = idx_dim;
+    raw_layer_bufts.assign(n_layer, nullptr);
 
     struct buft_cmp {
         bool operator()(ggml_backend_buffer_type_t a, ggml_backend_buffer_type_t b) const {
@@ -664,6 +688,7 @@ void llama_memory_hybrid_idx::init_raw_ring(
             raw_ring_size = 0;
             return;
         }
+        raw_layer_bufts[il] = buft;
         layers_by_buft[buft].push_back(il);
     }
 
@@ -679,7 +704,7 @@ void llama_memory_hybrid_idx::init_raw_ring(
             throw std::runtime_error("failed to create ggml context for indexer raw staging ring");
         }
         for (uint32_t il : ils) {
-            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), raw_type, idx_dim, raw_ring_size);
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), raw_type_cfg, idx_dim, raw_ring_size);
             ggml_format_name(t, "cache_idx_raw_l%u", il);
             raw_layers[il] = t;
             raw_layer_map[(int32_t) il] = (int32_t) il;
@@ -698,6 +723,76 @@ void llama_memory_hybrid_idx::init_raw_ring(
     cell_to_raw_slot.assign((size_t) total_cells, -1);
     raw_slot_to_cell.assign(raw_ring_size, -1);
     raw_ring_head = raw_ring_size > 1 ? 1u : 0u;
+}
+
+void llama_memory_hybrid_idx::ensure_raw_ring_for_batch(uint32_t n_batch) {
+    if (!use_raw_ring() || !mem_idx) {
+        return;
+    }
+    const uint32_t n_seq_max_eff = std::max<uint32_t>(1u, mem_idx->get_n_seq_max());
+    const uint32_t target = std::max<uint32_t>(raw_ring_size, GGML_PAD(n_batch + n_seq_max_eff * raw_keep_per_seq + 1u, 64u));
+    if (target <= raw_ring_size) {
+        return;
+    }
+
+    raw_ring_size = target;
+    raw_bufs.bufs.clear();
+
+    struct buft_cmp {
+        bool operator()(ggml_backend_buffer_type_t a, ggml_backend_buffer_type_t b) const {
+            return std::strcmp(ggml_backend_buft_name(a), ggml_backend_buft_name(b)) < 0;
+        }
+    };
+    std::map<ggml_backend_buffer_type_t, std::vector<uint32_t>, buft_cmp> layers_by_buft;
+    for (uint32_t il = 0; il < (uint32_t) raw_layer_bufts.size(); ++il) {
+        if (raw_layer_bufts[il] != nullptr) {
+            layers_by_buft[raw_layer_bufts[il]].push_back(il);
+        }
+    }
+
+    raw_layers.assign(raw_layer_bufts.size(), nullptr);
+    for (const auto & [buft, ils] : layers_by_buft) {
+        ggml_init_params p = {
+            /*.mem_size   =*/ ils.size() * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(p));
+        if (!ctx) {
+            throw std::runtime_error("failed to create ggml context for indexer raw staging ring");
+        }
+        for (uint32_t il : ils) {
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), raw_type, raw_idx_dim, raw_ring_size);
+            ggml_format_name(t, "cache_idx_raw_l%u", il);
+            raw_layers[il] = t;
+            raw_layer_map[(int32_t) il] = (int32_t) il;
+        }
+        ggml_backend_buffer_t buf = raw_bufs.emplace(std::move(ctx), buft, "idx raw ring");
+        if (buf) {
+            if (!raw_bufs.no_alloc) {
+                ggml_backend_buffer_clear(buf, 0);
+            }
+            LLAMA_LOG_INFO("%s: %10s idx raw staging ring resized (%u rows) = %6.2f MiB\n",
+                    __func__, ggml_backend_buffer_name(buf), raw_ring_size,
+                    ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
+        }
+    }
+
+    std::fill(cell_to_raw_slot.begin(), cell_to_raw_slot.end(), -1);
+    raw_slot_to_cell.assign(raw_ring_size, -1);
+    raw_ring_head = raw_ring_size > 1 ? 1u : 0u;
+}
+
+void llama_memory_hybrid_idx::raw_ring_state_get(std::vector<int32_t> & c2s, std::vector<int32_t> & s2c, uint32_t & head) const {
+    c2s  = cell_to_raw_slot;
+    s2c  = raw_slot_to_cell;
+    head = raw_ring_head;
+}
+
+void llama_memory_hybrid_idx::raw_ring_state_set(const std::vector<int32_t> & c2s, const std::vector<int32_t> & s2c, uint32_t head) {
+    cell_to_raw_slot = c2s;
+    raw_slot_to_cell = s2c;
+    raw_ring_head    = head;
 }
 
 ggml_tensor * llama_memory_hybrid_idx::get_k_raw_storage(int32_t il) const {
@@ -839,12 +934,23 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 }
 
-llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (mem_idx) {
+        invalidate_cuda_louver_cache();
+    }
+}
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);
 
     return *kpool_lay;
+}
+
+void llama_memory_hybrid_idx::kpool_layout_set(const kpool_layout & lay) {
+    if (!kpool_lay) {
+        kpool_lay = std::make_unique<kpool_layout>();
+    }
+    *kpool_lay = lay;
 }
 
 // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
@@ -999,6 +1105,17 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
+struct llama_memory_hybrid_idx_context::kpool_hist {
+    struct raw_ring_snap {
+        std::vector<int32_t> cell_to_raw_slot;
+        std::vector<int32_t> raw_slot_to_cell;
+        uint32_t             raw_ring_head = 0;
+    };
+    std::vector<llama_memory_hybrid_idx::kpool_layout> lay;
+    std::vector<kpool_state>                           st;
+    std::vector<raw_ring_snap>                         raw;
+};
+
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
 
 bool llama_memory_hybrid_idx_context::next() {
@@ -1016,6 +1133,31 @@ bool llama_memory_hybrid_idx_context::next() {
     return llama_memory_hybrid_context::next();
 }
 
+bool llama_memory_hybrid_idx_context::rewind() {
+    if (ctx_idx && !ctx_idx->rewind()) {
+        return false;
+    }
+    if (kpool_track() && (!kpool_h || kpool_h->st.size() < i_cur)) {
+        return false;
+    }
+    if (!llama_memory_hybrid_context::rewind()) {
+        return false;
+    }
+
+    i_cur  = 0;
+    replay = true;
+
+    return true;
+}
+
+void llama_memory_hybrid_idx_context::set_layerwise(bool active) {
+    lw_active = active;
+    llama_memory_hybrid_context::set_layerwise(active);
+    if (ctx_idx) {
+        ctx_idx->set_layerwise(active);
+    }
+}
+
 bool llama_memory_hybrid_idx_context::apply() {
     bool res = llama_memory_hybrid_context::apply();
 
@@ -1025,15 +1167,49 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
-        mem->kpool_layout_update();
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
         }
-        kpool_build_state(get_ubatch());
-        if (mem->use_raw_ring() && i_cur < sinfos_kpool.size()) {
-            mem->raw_ring_assign(get_ubatch(), sinfos_kpool[i_cur]);
+        if (replay) {
+            GGML_ASSERT(kpool_h && i_cur < kpool_h->st.size());
+            mem->kpool_layout_set(kpool_h->lay[i_cur]);
+            *kpool_st = kpool_h->st[i_cur];
+            if (mem->use_raw_ring()) {
+                GGML_ASSERT(i_cur < kpool_h->raw.size());
+                mem->raw_ring_state_set(
+                        kpool_h->raw[i_cur].cell_to_raw_slot,
+                        kpool_h->raw[i_cur].raw_slot_to_cell,
+                        kpool_h->raw[i_cur].raw_ring_head);
+            }
+            i_kpool = i_cur;
+        } else {
+            mem->kpool_layout_update();
+            kpool_build_state(get_ubatch());
+            if (mem->use_raw_ring() && i_cur < sinfos_kpool.size()) {
+                mem->raw_ring_assign(get_ubatch(), sinfos_kpool[i_cur]);
+            }
+            i_kpool = i_cur;
+            if (lw_active) {
+                if (!kpool_h) {
+                    kpool_h = std::make_unique<kpool_hist>();
+                }
+                if (kpool_h->lay.size() <= i_cur) {
+                    kpool_h->lay.resize(i_cur + 1);
+                    kpool_h->st.resize(i_cur + 1);
+                    if (mem->use_raw_ring()) {
+                        kpool_h->raw.resize(i_cur + 1);
+                    }
+                }
+                kpool_h->lay[i_cur] = mem->kpool_layout_get();
+                kpool_h->st[i_cur]  = *kpool_st;
+                if (mem->use_raw_ring()) {
+                    mem->raw_ring_state_get(
+                            kpool_h->raw[i_cur].cell_to_raw_slot,
+                            kpool_h->raw[i_cur].raw_slot_to_cell,
+                            kpool_h->raw[i_cur].raw_ring_head);
+                }
+            }
         }
-        i_kpool  = i_cur;
     }
 
     return res;

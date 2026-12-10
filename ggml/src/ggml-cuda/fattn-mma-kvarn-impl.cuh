@@ -218,12 +218,15 @@ static __device__ __forceinline__ bool ggml_cuda_fattn_kvarn_load_rotated_slice_
     const half * zp_axis = nullptr;
     const half * other_axis = nullptr;
     if (from_record) {
-        record = desc.records +
-            ((int64_t) record_group * desc.n_record_heads + record_head) * desc.record_bytes;
-        const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
-        scale_axis = (const half *) (record + payload_bytes);
-        zp_axis    = scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
-        other_axis = zp_axis + GGML_CUDA_FATTN_KVARN_DIM;
+        record = ggml_cuda_fattn_kvarn_record_ptr(desc, record_group, record_head);
+        if (record != nullptr) {
+            const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
+            scale_axis = (const half *) (record + payload_bytes);
+            zp_axis    = scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
+            other_axis = zp_axis + GGML_CUDA_FATTN_KVARN_DIM;
+        } else {
+            from_record = false;
+        }
     }
 
     for (int d = lane; d < GGML_CUDA_FATTN_KVARN_DIM; d += warp_size) {
@@ -304,7 +307,80 @@ static __device__ __noinline__ void ggml_cuda_fattn_kvarn_plan_kv_rows(
     }
 }
 
-template<int stride_tile, int nbatch_fa, int nthreads>
+static __device__ __forceinline__ int ggml_cuda_fattn_kvarn_kv_rows_stage_pos(
+        const ggml_cuda_fattn_kvarn_desc & desc,
+        const int group,
+        const int pos) {
+    const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
+    return stage_base + (group == 0 ? pos :
+        GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+}
+
+static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_store_u4_or_h2(
+        half2 * __restrict__ dst,
+        const half2 (&vals)[4]) {
+    if ((((uintptr_t) dst) & 15u) == 0) {
+        *(uint4 *) dst = *reinterpret_cast<const uint4 *>(vals);
+    } else {
+        dst[0] = vals[0];
+        dst[1] = vals[1];
+        dst[2] = vals[2];
+        dst[3] = vals[3];
+    }
+}
+
+static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_store_zero_u4(
+        half2 * __restrict__ dst) {
+    if ((((uintptr_t) dst) & 15u) == 0) {
+        *(uint4 *) dst = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        const half2 z = make_half2(0.0f, 0.0f);
+        dst[0] = z;
+        dst[1] = z;
+        dst[2] = z;
+        dst[3] = z;
+    }
+}
+
+static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_dequant_v8_kvarn4(
+        const uint32_t packed,
+        const float token_scale,
+        const float token_zp,
+        const half2 (&other_h2)[4],
+        half2 (&out_h2)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q0 = (packed >> (8 * i)) & 0x0fu;
+        const uint32_t q1 = (packed >> (8 * i + 4)) & 0x0fu;
+        const float2 o = __half22float2(other_h2[i]);
+        out_h2[i] = make_half2(
+            (float(q0) * token_scale + token_zp) * o.x,
+            (float(q1) * token_scale + token_zp) * o.y);
+    }
+}
+
+static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_dequant_v8_kvarn8(
+        const uint2 packed,
+        const float token_scale,
+        const float token_zp,
+        const half2 (&other_h2)[4],
+        half2 (&out_h2)[4]) {
+    const uint32_t words[2] = { packed.x, packed.y };
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t q0 = (words[w] >> (16 * i)) & 0xffu;
+            const uint32_t q1 = (words[w] >> (16 * i + 8)) & 0xffu;
+            const float2 o = __half22float2(other_h2[2 * w + i]);
+            out_h2[2 * w + i] = make_half2(
+                (float(q0) * token_scale + token_zp) * o.x,
+                (float(q1) * token_scale + token_zp) * o.y);
+        }
+    }
+}
+
+template<int D, int stride_tile, int nbatch_fa, int nthreads>
 static __device__ __noinline__ void ggml_cuda_fattn_kvarn_load_kv_rows_indirect(
         const ggml_cuda_fattn_kvarn_desc & desc,
         half2 * __restrict__ tile_KV,
@@ -324,53 +400,142 @@ static __device__ __noinline__ void ggml_cuda_fattn_kvarn_load_kv_rows_indirect(
     const int record_head = desc.head_base + slice;
     const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
 
-    if (kv_rows_same_record_group && nthreads % dim2_count_local == 0) {
-        const int dim2_lane = tid % dim2_count_local;
-        const int row_lane = tid / dim2_count_local;
-        const int row_stride = nthreads / dim2_count_local;
-        const int global_b = out_dim2_start + dim2_lane;
-        const int dim = 2 * (global_b - slice_dim2_start);
+    // Vectorized Value (token-major) loader for kv_rows (D=256 QSA):
+    // Each 16-thread group covers one 128-dim slice row (8 dims = 4 half2s = 1 uint4 per thread).
+    if constexpr (D == 256) {
+        if (desc.value &&
+                (desc.bits == 4 || desc.bits == 8) &&
+                (dim2_count_local & 3) == 0 &&
+                ((out_dim2_start - slice_dim2_start) & 3) == 0 &&
+                ((out_dim2_start - dim2_start) & 3) == 0 &&
+                (stride_tile & 3) == 0) {
+        const int chunks_per_row = dim2_count_local / 4;
+        if (chunks_per_row > 0 && nthreads % chunks_per_row == 0) {
+            const int chunk = tid % chunks_per_row;
+            const int row_v_lane = tid / chunks_per_row;
+            const int row_v_stride = nthreads / chunks_per_row;
+            const int d_rel = 2 * (out_dim2_start - slice_dim2_start) + chunk * 8;
+            const int dst_h2_off = (out_dim2_start - dim2_start) + chunk * 4;
+            const int row_bytes = GGML_CUDA_FATTN_KVARN_DIM * desc.bits / 8;
 
-        if (desc.value) {
-            const float2 other = __half22float2(*(const half2 *) (other_axis + dim));
-            for (int row = row_lane; row < nbatch_fa; row += row_stride) {
+#pragma unroll 1
+            for (int row = row_v_lane; row < nbatch_fa; row += row_v_stride) {
                 const int32_t cell = row_cells_smem[row];
+                half2 * dst_ptr = tile_KV + row * stride_tile + dst_h2_off;
                 if (cell < 0) {
-                    tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(0.0f, 0.0f);
+                    ggml_cuda_fattn_kvarn_store_zero_u4(dst_ptr);
                     continue;
                 }
-                const int pos = cell & (GGML_CUDA_FATTN_KVARN_DIM - 1);
-                const float token_scale = __half2float(scale_axis[pos]);
-                const float token_zp = __half2float(zp_axis[pos]);
-                const uint16_t q01 = ggml_cuda_fattn_kvarn_unpack_record_pair(
-                    record, pos * GGML_CUDA_FATTN_KVARN_DIM + dim, desc.bits);
-                const float x0 = (float(q01 & 0xffu) * token_scale + token_zp) * other.x;
-                const float x1 = (float(q01 >> 8) * token_scale + token_zp) * other.y;
-                tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(x0, x1);
-            }
-        } else {
-            const float2 dim_scale = __half22float2(*(const half2 *) (scale_axis + dim));
-            const float2 dim_zp = __half22float2(*(const half2 *) (zp_axis + dim));
-            for (int row = row_lane; row < nbatch_fa; row += row_stride) {
-                const int32_t cell = row_cells_smem[row];
-                if (cell < 0) {
-                    tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(0.0f, 0.0f);
-                    continue;
+                const int group = cell >> 7;
+                const int pos = cell & 127;
+                if (ggml_cuda_fattn_kvarn_group_from_stage(desc, group)) {
+                    const int stage_pos = ggml_cuda_fattn_kvarn_kv_rows_stage_pos(desc, group, pos);
+                    const int64_t base = ((int64_t) stage_pos * desc.n_record_heads + record_head) *
+                        GGML_CUDA_FATTN_KVARN_DIM;
+                    half2 stg_h2[4];
+                    const half2 * sh = (const half2 *) (desc.stage + base + d_rel);
+                    stg_h2[0] = sh[0]; stg_h2[1] = sh[1]; stg_h2[2] = sh[2]; stg_h2[3] = sh[3];
+                    ggml_cuda_fattn_kvarn_store_u4_or_h2(dst_ptr, stg_h2);
+                } else if (kv_rows_same_record_group || ggml_cuda_fattn_kvarn_group_from_record(desc, group)) {
+                    const uint8_t * rec = kv_rows_same_record_group ? record :
+                        ggml_cuda_fattn_kvarn_record_ptr(desc, desc.stream * desc.groups_per_stream + group, record_head);
+                    if (rec == nullptr) {
+                        ggml_cuda_fattn_kvarn_store_zero_u4(dst_ptr);
+                        continue;
+                    }
+                    const half * rec_scale = kv_rows_same_record_group ? scale_axis : (const half *) (rec + payload_bytes);
+                    const half * rec_zp    = kv_rows_same_record_group ? zp_axis    : (rec_scale + GGML_CUDA_FATTN_KVARN_DIM);
+                    const half * rec_other = kv_rows_same_record_group ? other_axis : (rec_zp + GGML_CUDA_FATTN_KVARN_DIM);
+                    half2 other_h2[4];
+                    const half2 * oh = (const half2 *) (rec_other + d_rel);
+                    other_h2[0] = oh[0]; other_h2[1] = oh[1]; other_h2[2] = oh[2]; other_h2[3] = oh[3];
+                    const float token_scale = __half2float(rec_scale[pos]);
+                    const float token_zp    = __half2float(rec_zp[pos]);
+                    half2 out_h2[4];
+                    if (desc.bits == 4) {
+                        const uint32_t packed = *(const uint32_t *) (rec + pos * row_bytes + (d_rel >> 1));
+                        ggml_cuda_fattn_kvarn_dequant_v8_kvarn4(packed, token_scale, token_zp, other_h2, out_h2);
+                    } else {
+                        const uint2 packed = *(const uint2 *) (rec + pos * row_bytes + d_rel);
+                        ggml_cuda_fattn_kvarn_dequant_v8_kvarn8(packed, token_scale, token_zp, other_h2, out_h2);
+                    }
+                    ggml_cuda_fattn_kvarn_store_u4_or_h2(dst_ptr, out_h2);
+                } else {
+                    ggml_cuda_fattn_kvarn_store_zero_u4(dst_ptr);
                 }
-                const int pos = cell & (GGML_CUDA_FATTN_KVARN_DIM - 1);
-                const float token_other = __half2float(other_axis[pos]);
-                const uint8_t q0 = ggml_cuda_fattn_kvarn_unpack_record(
-                    record, (dim + 0) * GGML_CUDA_FATTN_KVARN_DIM + pos, desc.bits);
-                const uint8_t q1 = ggml_cuda_fattn_kvarn_unpack_record(
-                    record, (dim + 1) * GGML_CUDA_FATTN_KVARN_DIM + pos, desc.bits);
-                const float x0 = (float(q0) * dim_scale.x + dim_zp.x) * token_other;
-                const float x1 = (float(q1) * dim_scale.y + dim_zp.y) * token_other;
-                tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(x0, x1);
             }
+            return;
         }
-        return;
+        }
     }
 
+    // Vectorized Key (dimension-major) loader for kv_rows (D=256 QSA):
+    // Each thread holds one dim pair (dim, dim+1) stationary across 4-token kpool=4 blocks.
+    if constexpr (D == 256) {
+        bool fast_k_all_done = false;
+        if (!desc.value &&
+                (desc.bits == 4 || desc.bits == 8) &&
+                (nbatch_fa & 3) == 0 &&
+                nthreads % dim2_count_local == 0) {
+        const int dim2_lane = tid % dim2_count_local;
+        const int worker_lane = tid / dim2_count_local;
+        const int worker_stride = nthreads / dim2_count_local;
+        const int global_b = out_dim2_start + dim2_lane;
+        const int dim = 2 * (global_b - slice_dim2_start);
+        const int dst_col = global_b - dim2_start;
+        const int row_bytes = GGML_CUDA_FATTN_KVARN_DIM * desc.bits / 8;
+        int any_unaligned = 0;
+
+#pragma unroll 1
+        for (int q = worker_lane; q < nbatch_fa / 4; q += worker_stride) {
+            const int row_base = 4 * q;
+            const int32_t c0 = row_cells_smem[row_base + 0];
+            const int32_t c1 = row_cells_smem[row_base + 1];
+            const int32_t c2 = row_cells_smem[row_base + 2];
+            const int32_t c3 = row_cells_smem[row_base + 3];
+            const int group0 = c0 >= 0 ? (c0 >> 7) : -1;
+            const int pos0 = c0 & 127;
+            if (c0 >= 0 && (pos0 & 3) == 0 && c1 == c0 + 1 && c2 == c0 + 2 && c3 == c0 + 3 &&
+                    (kv_rows_same_record_group || ggml_cuda_fattn_kvarn_group_from_record(desc, group0))) {
+                const uint8_t * rec = kv_rows_same_record_group ? record :
+                    ggml_cuda_fattn_kvarn_record_ptr(desc, desc.stream * desc.groups_per_stream + group0, record_head);
+                if (rec == nullptr) {
+                    any_unaligned = 1;
+                    continue;
+                }
+                const half * rec_scale = kv_rows_same_record_group ? scale_axis : (const half *) (rec + payload_bytes);
+                const half * rec_zp    = kv_rows_same_record_group ? zp_axis    : (rec_scale + GGML_CUDA_FATTN_KVARN_DIM);
+                const half * rec_other = kv_rows_same_record_group ? other_axis : (rec_zp + GGML_CUDA_FATTN_KVARN_DIM);
+                const float2 dim_scale = __half22float2(*(const half2 *) (rec_scale + dim));
+                const float2 dim_zp    = __half22float2(*(const half2 *) (rec_zp + dim));
+                const uint32_t w0 = desc.bits == 4
+                    ? uint32_t(*(const uint16_t *) (rec + (dim + 0) * row_bytes + (pos0 >> 1)))
+                    : *(const uint32_t *) (rec + (dim + 0) * row_bytes + pos0);
+                const uint32_t w1 = desc.bits == 4
+                    ? uint32_t(*(const uint16_t *) (rec + (dim + 1) * row_bytes + (pos0 >> 1)))
+                    : *(const uint32_t *) (rec + (dim + 1) * row_bytes + pos0);
+                const uint32_t mask = desc.bits == 4 ? 0x0fu : 0xffu;
+#pragma unroll 1
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t q0 = (w0 >> (desc.bits * k)) & mask;
+                    const uint32_t q1 = (w1 >> (desc.bits * k)) & mask;
+                    const float o = __half2float(rec_other[pos0 + k]);
+                    tile_KV[(row_base + k) * stride_tile + dst_col] = make_half2(
+                        (float(q0) * dim_scale.x + dim_zp.x) * o,
+                        (float(q1) * dim_scale.y + dim_zp.y) * o);
+                }
+            } else {
+                any_unaligned = 1;
+            }
+        }
+        fast_k_all_done = (__syncthreads_or(any_unaligned) == 0);
+        if (fast_k_all_done) {
+            return;
+        }
+    }
+    }
+
+#pragma unroll 1
     for (int idx = tid; idx < nbatch_fa * dim2_count_local; idx += nthreads) {
         const int row = idx / dim2_count_local;
         const int global_b = out_dim2_start + idx - row * dim2_count_local;
@@ -383,17 +548,18 @@ static __device__ __noinline__ void ggml_cuda_fattn_kvarn_load_kv_rows_indirect(
         const int group = cell / GGML_CUDA_FATTN_KVARN_DIM;
         const int pos = cell - group * GGML_CUDA_FATTN_KVARN_DIM;
         if (ggml_cuda_fattn_kvarn_group_from_stage(desc, group)) {
-            const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
-            const int stage_pos = stage_base + (group == 0 ? pos :
-                GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+            const int stage_pos = ggml_cuda_fattn_kvarn_kv_rows_stage_pos(desc, group, pos);
             const int64_t base = ((int64_t) stage_pos * desc.n_record_heads + record_head) *
                 GGML_CUDA_FATTN_KVARN_DIM;
             tile_KV[row * stride_tile + global_b - dim2_start] =
                 ((const half2 *) (desc.stage + base))[dim / 2];
         } else if (ggml_cuda_fattn_kvarn_group_from_record(desc, group)) {
             const int rg = desc.stream * desc.groups_per_stream + group;
-            const uint8_t * rec = desc.records +
-                ((int64_t) rg * desc.n_record_heads + record_head) * desc.record_bytes;
+            const uint8_t * rec = ggml_cuda_fattn_kvarn_record_ptr(desc, rg, record_head);
+            if (rec == nullptr) {
+                tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(0.0f, 0.0f);
+                continue;
+            }
             const half * rec_scale = (const half *) (rec + payload_bytes);
             const half * rec_zp    = rec_scale + GGML_CUDA_FATTN_KVARN_DIM;
             const half * rec_other = rec_zp + GGML_CUDA_FATTN_KVARN_DIM;
@@ -472,6 +638,7 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
         (desc.stream * desc.groups_per_stream + row_cells_smem[0] / GGML_CUDA_FATTN_KVARN_DIM) :
         tile.record_group;
 
+#pragma unroll 1
     for (int slice = dim2_start / dim2_per_slice; slice < (dim2_end + dim2_per_slice - 1) / dim2_per_slice; ++slice) {
         const int slice_dim2_start = slice * dim2_per_slice;
         const int out_dim2_start = max(dim2_start, slice_dim2_start);
@@ -647,25 +814,30 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
             }
 
             const uint8_t * record = nullptr;
-            if (fast_record) {
-                record = desc.records + ((int64_t) record_group * desc.n_record_heads + desc.head_base + slice) * desc.record_bytes;
-                const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
-                const half * scale_axis = (const half *) (record + payload_bytes);
-                const half * zp_axis    = scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
-                const half * other_axis = zp_axis + GGML_CUDA_FATTN_KVARN_DIM;
-                for (int i = tid; i < GGML_CUDA_FATTN_KVARN_DIM; i += nthreads) {
-                    scale_smem[i] = scale_axis[i];
-                    scale_smem[GGML_CUDA_FATTN_KVARN_DIM + i] = zp_axis[i];
-                    scale_smem[2 * GGML_CUDA_FATTN_KVARN_DIM + i] = other_axis[i];
+            bool fast_record_ok = fast_record;
+            if (fast_record_ok) {
+                record = ggml_cuda_fattn_kvarn_record_ptr(desc, record_group, desc.head_base + slice);
+                if (record == nullptr) {
+                    fast_record_ok = false;
+                } else {
+                    const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
+                    const half * scale_axis = (const half *) (record + payload_bytes);
+                    const half * zp_axis    = scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
+                    const half * other_axis = zp_axis + GGML_CUDA_FATTN_KVARN_DIM;
+                    for (int i = tid; i < GGML_CUDA_FATTN_KVARN_DIM; i += nthreads) {
+                        scale_smem[i] = scale_axis[i];
+                        scale_smem[GGML_CUDA_FATTN_KVARN_DIM + i] = zp_axis[i];
+                        scale_smem[2 * GGML_CUDA_FATTN_KVARN_DIM + i] = other_axis[i];
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
 
             for (int row = warp; row < nbatch_fa; row += warps_per_block) {
                 const bool valid_row = !oob_check || row < i_sup;
                 float * row0 = scratch0 + warp * GGML_CUDA_FATTN_KVARN_DIM;
                 float * row1 = scratch1 + warp * GGML_CUDA_FATTN_KVARN_DIM;
-                if (fast_record && valid_row) {
+                if (fast_record_ok && valid_row) {
                     ggml_cuda_fattn_kvarn_load_rotated_slice_record_warp(
                         desc, record, tile.pos_begin + row, row0, scale_smem, lane);
                 } else {
@@ -679,7 +851,7 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
                 }
                 ggml_cuda_fattn_kvarn_mma_syncwarp();
             }
-            if (fast_record) {
+            if (fast_record_ok) {
                 __syncthreads();
             }
             continue;
@@ -692,7 +864,16 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
 
         const bool use_axis_cache = stream_record || (!dim_major_K && kv_rows_same_record_group);
         if (use_axis_cache) {
-            record = desc.records + ((int64_t) record_group * desc.n_record_heads + desc.head_base + slice) * desc.record_bytes;
+            record = ggml_cuda_fattn_kvarn_record_ptr(desc, record_group, desc.head_base + slice);
+            if (record == nullptr) {
+                const int dim2_cnt = out_dim2_end - out_dim2_start;
+                for (int idx = tid; idx < nbatch_fa * dim2_cnt; idx += nthreads) {
+                    const int row = idx / dim2_cnt;
+                    const int global_b = out_dim2_start + idx - row * dim2_cnt;
+                    tile_KV[row * stride_tile + global_b - dim2_start] = make_half2(0.0f, 0.0f);
+                }
+                continue;
+            }
             const int payload_bytes = ggml_cuda_fattn_kvarn_mma_record_payload_bytes(desc.bits);
             scale_axis = (const half *) (record + payload_bytes);
             zp_axis    = scale_axis + GGML_CUDA_FATTN_KVARN_DIM;
@@ -706,10 +887,21 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
                     const int axis_tag = (desc.value ? slices : 0) + slice;
                     const bool load_axes = axis_group_tags[axis_tag] != record_group;
                     if (load_axes) {
-                        for (int i = tid; i < GGML_CUDA_FATTN_KVARN_DIM; i += nthreads) {
-                            axis_smem[i] = scale_axis[i];
-                            axis_smem[GGML_CUDA_FATTN_KVARN_DIM + i] = zp_axis[i];
-                            axis_smem[2 * GGML_CUDA_FATTN_KVARN_DIM + i] = other_axis[i];
+                        if ((((uintptr_t) axis_smem | (uintptr_t) scale_axis) & 15u) == 0) {
+                            constexpr int u4_per_axis = GGML_CUDA_FATTN_KVARN_DIM / 8;
+                            for (int i = tid; i < 3 * u4_per_axis; i += nthreads) {
+                                const int axis = i / u4_per_axis;
+                                const int off  = (i - axis * u4_per_axis) * 8;
+                                const half * src_axis = axis == 0 ? scale_axis : (axis == 1 ? zp_axis : other_axis);
+                                *(uint4 *) (axis_smem + axis * GGML_CUDA_FATTN_KVARN_DIM + off) =
+                                    *(const uint4 *) (src_axis + off);
+                            }
+                        } else {
+                            for (int i = tid; i < GGML_CUDA_FATTN_KVARN_DIM; i += nthreads) {
+                                axis_smem[i] = scale_axis[i];
+                                axis_smem[GGML_CUDA_FATTN_KVARN_DIM + i] = zp_axis[i];
+                                axis_smem[2 * GGML_CUDA_FATTN_KVARN_DIM + i] = other_axis[i];
+                            }
                         }
                         __syncthreads();
                         if (tid == 0) {
@@ -882,7 +1074,7 @@ static __device__ __forceinline__ void flash_attn_ext_kvarn_load_tile(
             }
 
             if (desc.kv_rows != nullptr && row_cells_smem != nullptr && !stream_record) {
-                ggml_cuda_fattn_kvarn_load_kv_rows_indirect<stride_tile, nbatch_fa, nthreads>(
+                ggml_cuda_fattn_kvarn_load_kv_rows_indirect<D, stride_tile, nbatch_fa, nthreads>(
                     desc, tile_KV, row_cells_smem, tid, slice, slice_dim2_start,
                     out_dim2_start, out_dim2_end, dim2_start,
                     kv_rows_same_record_group, record, scale_axis, zp_axis, other_axis);

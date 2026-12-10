@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Beehive OSS"
            Manufacturer="NANOTRIK.AI"
-           Version="0.5.0.8"
+           Version="0.3.0.0"
            UpgradeCode="c52a921d-723b-41ec-b28e-5b12871f3020"
            Scope="perMachine"
            Language="1033">

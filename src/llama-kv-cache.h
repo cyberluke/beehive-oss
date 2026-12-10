@@ -325,7 +325,7 @@ public:
     ggml_tensor * resolve_kv_tier_writeback(
             ggml_context * ctx, ggml_tensor * k_idxs, ggml_tensor * slot_k_idxs,
             ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
-    ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il) const;
+    ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool all_resident = false) const;
     bool can_kv_tier_prefill_stage(int32_t il, int64_t n_tokens, const ggml_tensor * k_cur, const ggml_tensor * v_cur) const;
     ggml_tensor * cpy_k_kv_tier_stage(ggml_context * ctx, ggml_tensor * k_cur, int32_t il) const;
     ggml_tensor * cpy_v_kv_tier_stage(ggml_context * ctx, ggml_tensor * v_cur, int32_t il) const;
@@ -334,6 +334,9 @@ public:
             ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
     bool can_kv_tier_prefill_gather(int32_t il) const;
     uint32_t get_kv_tier_gather_chunk(int32_t n_q, int32_t n_kv_sel) const;
+    uint32_t get_kv_tier_safe_gather_chunk(
+            int32_t n_q, int32_t n_kv_sel, bool block_aligned, int32_t tail_tokens,
+            int32_t il = -1, int32_t n_kv_cur = -1) const;
     uint32_t get_kv_tier_max_gather_rows(int32_t il) const;
     ggml_tensor * resolve_kv_tier_prefill_gather(
             ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool staged) const;
@@ -375,6 +378,9 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    void start_tier_batch();
+    void finish_tier_batch(ggml_status status);
+
     //
     // input API
     //
@@ -404,12 +410,12 @@ public:
     void set_input_kq_mask_tail(
             ggml_tensor * body, ggml_tensor * exact,
             ggml_tensor * read_idxs, ggml_tensor * body_read_idxs, ggml_tensor * bias_read_idxs,
-            const llama_ubatch * ubatch, bool causal_attn) const;
+            const llama_ubatch * ubatch, bool causal_attn, uint32_t n_kv_hint = 0) const;
     void set_input_kq_mask_tail_mapped(
             ggml_tensor * body, ggml_tensor * exact,
             ggml_tensor * read_idxs, ggml_tensor * body_read_idxs, ggml_tensor * bias_read_idxs,
             const llama_ubatch * ubatch, bool causal_attn,
-            const std::vector<int64_t> & read_cells) const;
+            const std::vector<int64_t> & read_cells, uint32_t n_kv_hint = 0) const;
     bool can_pack_tail_body(const llama_ubatch & ubatch) const;
     void set_input_tail_body_plan(
             ggml_tensor * query_order, ggml_tensor * run_desc,
@@ -420,7 +426,7 @@ public:
     const llama_kv_cells & get_cells(uint32_t stream) const { return v_cells[stream]; }
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_attn_mask_mapped(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch,
-            bool causal_attn, const std::vector<int64_t> & read_cells) const;
+            bool causal_attn, const std::vector<int64_t> & read_cells, bool fill_rows = true) const;
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
     //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
@@ -442,6 +448,8 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    friend class llama_kv_cache_context;
+
     bool seq_rm_unchecked(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
     void reset_allocation_head(llama_seq_id seq_id);
     void rebuild_allocation_head(llama_seq_id seq_id);
@@ -610,8 +618,16 @@ private:
     mutable kv_tier_prefill_plan_hdr         tier_prefill_hdr {};
     mutable std::vector<int64_t>             tier_prefill_runs;
     mutable uint32_t                         tier_gather_chunk_cap = 512;
+    mutable uint32_t                         tier_host_gen = 0;
+    mutable bool                             tier_writeback_failed = false;
+    mutable bool                             tier_graph_active = false;
+    std::vector<uint32_t>                    tier_last_ubatch_cells;
 
+    void drain_kv_tier() const;
     void reset_tier_meta() const;
+    void invalidate_kv_tier_cells(const std::vector<uint32_t> & cells_to_invalidate, bool clear_abort = false) const;
+    bool has_kv_tier_abort_flag() const;
+    void set_kv_tier_abort_flag(bool aborted) const;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -740,6 +756,8 @@ public:
     //
 
     bool next()  override;
+    bool rewind() override;
+    void set_layerwise(bool active) override { lw_active = active; }
     bool apply() override;
     void graph_compute_start() override;
     void graph_compute_finish(ggml_status status) override;
@@ -795,7 +813,7 @@ public:
     virtual ggml_tensor * resolve_kv_tier_writeback(
             ggml_context * ctx, ggml_tensor * k_idxs, ggml_tensor * slot_k_idxs,
             ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
-    virtual ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il) const;
+    virtual ggml_tensor * resolve_kv_tier_read(ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool all_resident = false) const;
     virtual bool can_kv_tier_prefill_stage(int32_t il, int64_t n_tokens, const ggml_tensor * k_cur, const ggml_tensor * v_cur) const;
     virtual ggml_tensor * cpy_k_kv_tier_stage(ggml_context * ctx, ggml_tensor * k_cur, int32_t il) const;
     virtual ggml_tensor * cpy_v_kv_tier_stage(ggml_context * ctx, ggml_tensor * v_cur, int32_t il) const;
@@ -804,6 +822,9 @@ public:
             ggml_tensor * k_written, ggml_tensor * v_written, int32_t il) const;
     virtual bool can_kv_tier_prefill_gather(int32_t il) const;
     virtual uint32_t get_kv_tier_gather_chunk(int32_t n_q, int32_t n_kv_sel) const;
+    virtual uint32_t get_kv_tier_safe_gather_chunk(
+            int32_t n_q, int32_t n_kv_sel, bool block_aligned, int32_t tail_tokens,
+            int32_t il = -1, int32_t n_kv_cur = -1) const;
     virtual uint32_t get_kv_tier_max_gather_rows(int32_t il) const;
     virtual ggml_tensor * resolve_kv_tier_prefill_gather(
             ggml_context * ctx, ggml_tensor * kv_rows, ggml_tensor * dep, int32_t il, bool staged) const;
@@ -904,4 +925,17 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool lw_active = false;
+    bool replay    = false;
+
+    struct lw_hist_entry {
+        int32_t  n_kv      = 0;
+        uint32_t n_kv_rows = 0;
+        llama_kv_cache::kv_tier_prefill_plan_hdr tier_prefill_hdr {};
+        std::vector<int64_t>  tier_prefill_runs;
+        std::vector<uint32_t> tier_last_ubatch_cells;
+    };
+    std::vector<lw_hist_entry> n_kv_hist;
+    mutable std::vector<std::vector<int32_t>> attn_rows_hist;
 };

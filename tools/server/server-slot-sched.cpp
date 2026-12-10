@@ -7,7 +7,41 @@
 
 #include <algorithm>
 #include <chrono>
+#include <unordered_map>
 #include <unordered_set>
+
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <time.h>
+#endif
+
+static double server_thread_cpu_time_ms() {
+#ifdef _WIN32
+    FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+    if (!GetThreadTimes(GetCurrentThread(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        return 0.0;
+    }
+    ULARGE_INTEGER k, u;
+    k.LowPart  = ft_kernel.dwLowDateTime;
+    k.HighPart = ft_kernel.dwHighDateTime;
+    u.LowPart  = ft_user.dwLowDateTime;
+    u.HighPart = ft_user.dwHighDateTime;
+    return double(k.QuadPart + u.QuadPart) * 1e-4;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return 0.0;
+    }
+    return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) * 1e-6;
+#endif
+}
 
 //
 // server_prompt
@@ -100,6 +134,116 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+void server_prompt_cache::start_reaper() {
+    reaper_stop = false;
+    reaper_thread = std::thread(&server_prompt_cache::reaper_loop, this);
+}
+
+void server_prompt_cache::stop_reaper() {
+    {
+        std::lock_guard<std::mutex> lock(reaper_mtx);
+        reaper_stop = true;
+    }
+    reaper_cv.notify_all();
+    if (reaper_thread.joinable()) {
+        reaper_thread.join();
+    }
+}
+
+void server_prompt_cache::drain_pending_free() {
+    std::unique_lock<std::mutex> lock(reaper_mtx);
+    reaper_idle_cv.wait(lock, [&]() {
+        return reaper_queue.empty() && !reaper_busy;
+    });
+}
+
+void server_prompt_cache::reaper_loop() {
+    while (true) {
+        std::list<server_prompt_cache_state> batch;
+        size_t batch_bytes = 0;
+        {
+            std::unique_lock<std::mutex> lock(reaper_mtx);
+            reaper_cv.wait(lock, [&]() {
+                return reaper_stop || !reaper_queue.empty();
+            });
+            if (reaper_stop && reaper_queue.empty()) {
+                break;
+            }
+            batch.splice(batch.end(), reaper_queue);
+            batch_bytes = reaper_queued_bytes;
+            reaper_queued_bytes = 0;
+            reaper_busy = true;
+        }
+
+        // Destroy evicted payloads off the scheduler thread without holding reaper_mtx.
+        batch.clear();
+        if (batch_bytes > 0) {
+            pending_free_bytes.fetch_sub(batch_bytes, std::memory_order_acq_rel);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(reaper_mtx);
+            reaper_busy = false;
+            if (reaper_queue.empty()) {
+                reaper_idle_cv.notify_all();
+            }
+        }
+    }
+}
+
+void server_prompt_cache::enqueue_destroy(std::list<server_prompt_cache_state> && detached, size_t detached_bytes) {
+    if (detached.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(reaper_mtx);
+        if (detached_bytes > 0) {
+            pending_free_bytes.fetch_add(detached_bytes, std::memory_order_acq_rel);
+        }
+        reaper_queue.splice(reaper_queue.end(), detached);
+        reaper_queued_bytes += detached_bytes;
+    }
+    reaper_cv.notify_one();
+}
+
+bool server_prompt_cache::has_covering_entry(
+        const server_prompt & prompt,
+        int32_t reuse_alignment,
+        size_t max_short_append_tokens) const {
+    if (prompt.tokens.empty()) {
+        return true;
+    }
+    const int32_t alignment = std::max(1, reuse_alignment);
+    for (const auto & state : states) {
+        if (!are_lora_equal(state.prompt.lora, prompt.lora)) {
+            continue;
+        }
+        const size_t lcp = state.prompt.tokens.get_common_prefix(prompt.tokens);
+        // Exact or superset entry already in cache: admit() would skip anyway.
+        if (lcp == prompt.tokens.size()) {
+            return true;
+        }
+        if (max_short_append_tokens > 0 &&
+                lcp == state.prompt.tokens.size() &&
+                (prompt.tokens.size() - lcp) < max_short_append_tokens &&
+                lcp % alignment == 0) {
+            if (prompt.checkpoints.empty()) {
+                return true;
+            }
+            for (const auto & ckpt : state.prompt.checkpoints) {
+                if (ckpt &&
+                        ckpt->n_tokens > 0 &&
+                        ckpt->n_tokens <= (int64_t) lcp &&
+                        ckpt->n_tokens % alignment == 0 &&
+                        (prompt.tokens.size() - size_t(ckpt->n_tokens)) < max_short_append_tokens) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 server_prompt_cache_state * server_prompt_cache::admit(server_prompt_cache_state && candidate) {
     ++admission_attempts;
     // first check if the current state is contained fully in the cache
@@ -115,31 +259,47 @@ server_prompt_cache_state * server_prompt_cache::admit(server_prompt_cache_state
 
     // Count retained immutable checkpoint buffers once across cache entries.
     // Copying a server_prompt shares these buffers and detaches on mutation.
-    std::unordered_set<const void *> retained_checkpoint_storage;
+    std::unordered_map<const void *, size_t> retained_ckpt_refcounts;
+    size_t live_bytes = 0;
     for (const auto & state : states) {
+        live_bytes += state.data.size();
+        std::unordered_set<const void *> seen;
         for (const auto & ckpt : state.prompt.checkpoints) {
             const auto & checkpoint = *ckpt;
-            retained_checkpoint_storage.insert(checkpoint.data_tgt.storage_id());
-            retained_checkpoint_storage.insert(checkpoint.data_dft.storage_id());
-            if (!checkpoint.data_spec.empty()) {
-                retained_checkpoint_storage.insert(checkpoint.data_spec.data());
+            if (!checkpoint.data_tgt.empty() && seen.insert(checkpoint.data_tgt.storage_id()).second) {
+                if (++retained_ckpt_refcounts[checkpoint.data_tgt.storage_id()] == 1) {
+                    live_bytes += checkpoint.data_tgt.size();
+                }
+            }
+            if (!checkpoint.data_dft.empty() && seen.insert(checkpoint.data_dft.storage_id()).second) {
+                if (++retained_ckpt_refcounts[checkpoint.data_dft.storage_id()] == 1) {
+                    live_bytes += checkpoint.data_dft.size();
+                }
+            }
+            if (!checkpoint.data_spec.empty() && seen.insert(checkpoint.data_spec.data()).second) {
+                if (++retained_ckpt_refcounts[checkpoint.data_spec.data()] == 1) {
+                    live_bytes += checkpoint.data_spec.size();
+                }
             }
         }
     }
     size_t checkpoints_size = 0;
-    for (const auto & checkpoint : candidate.prompt.checkpoints) {
-        const auto & ckpt = *checkpoint;
-        if (!ckpt.data_tgt.empty() &&
-                retained_checkpoint_storage.insert(ckpt.data_tgt.storage_id()).second) {
-            checkpoints_size += ckpt.data_tgt.size();
-        }
-        if (!ckpt.data_dft.empty() &&
-                retained_checkpoint_storage.insert(ckpt.data_dft.storage_id()).second) {
-            checkpoints_size += ckpt.data_dft.size();
-        }
-        if (!ckpt.data_spec.empty() &&
-                retained_checkpoint_storage.insert(ckpt.data_spec.data()).second) {
-            checkpoints_size += ckpt.data_spec.size();
+    {
+        std::unordered_set<const void *> seen_new;
+        for (const auto & checkpoint : candidate.prompt.checkpoints) {
+            const auto & ckpt = *checkpoint;
+            if (!ckpt.data_tgt.empty() && seen_new.insert(ckpt.data_tgt.storage_id()).second &&
+                    retained_ckpt_refcounts.find(ckpt.data_tgt.storage_id()) == retained_ckpt_refcounts.end()) {
+                checkpoints_size += ckpt.data_tgt.size();
+            }
+            if (!ckpt.data_dft.empty() && seen_new.insert(ckpt.data_dft.storage_id()).second &&
+                    retained_ckpt_refcounts.find(ckpt.data_dft.storage_id()) == retained_ckpt_refcounts.end()) {
+                checkpoints_size += ckpt.data_dft.size();
+            }
+            if (!ckpt.data_spec.empty() && seen_new.insert(ckpt.data_spec.data()).second &&
+                    retained_ckpt_refcounts.find(ckpt.data_spec.data()) == retained_ckpt_refcounts.end()) {
+                checkpoints_size += ckpt.data_spec.size();
+            }
         }
     }
 
@@ -166,6 +326,60 @@ server_prompt_cache_state * server_prompt_cache::admit(server_prompt_cache_state
     }
     auto admitted = std::prev(states.end());
 
+    live_bytes += admitted->data.size();
+    {
+        std::unordered_set<const void *> seen;
+        for (const auto & ckpt : admitted->prompt.checkpoints) {
+            const auto & c = *ckpt;
+            if (!c.data_tgt.empty() && seen.insert(c.data_tgt.storage_id()).second) {
+                if (++retained_ckpt_refcounts[c.data_tgt.storage_id()] == 1) {
+                    live_bytes += c.data_tgt.size();
+                }
+            }
+            if (!c.data_dft.empty() && seen.insert(c.data_dft.storage_id()).second) {
+                if (++retained_ckpt_refcounts[c.data_dft.storage_id()] == 1) {
+                    live_bytes += c.data_dft.size();
+                }
+            }
+            if (!c.data_spec.empty() && seen.insert(c.data_spec.data()).second) {
+                if (++retained_ckpt_refcounts[c.data_spec.data()] == 1) {
+                    live_bytes += c.data_spec.size();
+                }
+            }
+        }
+    }
+
+    std::list<server_prompt_cache_state> detached;
+    size_t detached_bytes = 0;
+    const auto detach_for_admit = [&](std::list<server_prompt_cache_state>::iterator it) {
+        size_t delta_bytes = it->data.size();
+        std::unordered_set<const void *> seen;
+        for (const auto & ckpt : it->prompt.checkpoints) {
+            const auto & c = *ckpt;
+            if (!c.data_tgt.empty() && seen.insert(c.data_tgt.storage_id()).second) {
+                auto rc = retained_ckpt_refcounts.find(c.data_tgt.storage_id());
+                if (rc != retained_ckpt_refcounts.end() && --(rc->second) == 0) {
+                    delta_bytes += c.data_tgt.size();
+                }
+            }
+            if (!c.data_dft.empty() && seen.insert(c.data_dft.storage_id()).second) {
+                auto rc = retained_ckpt_refcounts.find(c.data_dft.storage_id());
+                if (rc != retained_ckpt_refcounts.end() && --(rc->second) == 0) {
+                    delta_bytes += c.data_dft.size();
+                }
+            }
+            if (!c.data_spec.empty() && seen.insert(c.data_spec.data()).second) {
+                auto rc = retained_ckpt_refcounts.find(c.data_spec.data());
+                if (rc != retained_ckpt_refcounts.end() && --(rc->second) == 0) {
+                    delta_bytes += c.data_spec.size();
+                }
+            }
+        }
+        live_bytes = live_bytes >= delta_bytes ? (live_bytes - delta_bytes) : 0;
+        detached_bytes += delta_bytes;
+        detached.splice(detached.end(), states, it);
+    };
+
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
         if (it == admitted) {
@@ -177,21 +391,31 @@ server_prompt_cache_state * server_prompt_cache::admit(server_prompt_cache_state
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, admitted->prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
-            it = states.erase(it);
+            auto to_remove = it++;
+            detach_for_admit(to_remove);
         } else {
             ++it;
         }
     }
 
     if (limit_size > 0) {
+        const size_t initial_pending_bytes = pending_free_bytes.load(std::memory_order_acquire);
         // The candidate is already present and fully materialized. Evict only
-        // older entries until unique payload accounting is within budget.
-        while (!states.empty() && accounted_size() > limit_size) {
+        // older entries until unique payload accounting (+ pending frees) is within budget.
+        while (states.size() > 1 && (live_bytes > limit_size || live_bytes + initial_pending_bytes > limit_size)) {
+            auto it = states.begin();
+            if (it == admitted) {
+                break;
+            }
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().accounted_size() / (1024.0 * 1024.0));
+                    it->accounted_size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            detach_for_admit(it);
         }
+    }
+
+    if (!detached.empty()) {
+        enqueue_destroy(std::move(detached), detached_bytes);
     }
 
     ++admission_successes;
@@ -227,7 +451,40 @@ server_prompt_cache_state * server_prompt_cache::alloc(
 bool server_prompt_cache::erase(const server_prompt_cache_state * entry) {
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (&*it == entry) {
-            states.erase(it);
+            size_t delta_bytes = it->data.size();
+            if (!it->prompt.checkpoints.empty()) {
+                std::unordered_set<const void *> retained;
+                for (auto other = states.begin(); other != states.end(); ++other) {
+                    if (other == it) {
+                        continue;
+                    }
+                    for (const auto & ckpt : other->prompt.checkpoints) {
+                        const auto & c = *ckpt;
+                        if (!c.data_tgt.empty()) retained.insert(c.data_tgt.storage_id());
+                        if (!c.data_dft.empty()) retained.insert(c.data_dft.storage_id());
+                        if (!c.data_spec.empty()) retained.insert(c.data_spec.data());
+                    }
+                }
+                std::unordered_set<const void *> seen;
+                for (const auto & ckpt : it->prompt.checkpoints) {
+                    const auto & c = *ckpt;
+                    if (!c.data_tgt.empty() && seen.insert(c.data_tgt.storage_id()).second &&
+                            retained.find(c.data_tgt.storage_id()) == retained.end()) {
+                        delta_bytes += c.data_tgt.size();
+                    }
+                    if (!c.data_dft.empty() && seen.insert(c.data_dft.storage_id()).second &&
+                            retained.find(c.data_dft.storage_id()) == retained.end()) {
+                        delta_bytes += c.data_dft.size();
+                    }
+                    if (!c.data_spec.empty() && seen.insert(c.data_spec.data()).second &&
+                            retained.find(c.data_spec.data()) == retained.end()) {
+                        delta_bytes += c.data_spec.size();
+                    }
+                }
+            }
+            std::list<server_prompt_cache_state> detached;
+            detached.splice(detached.end(), states, it);
+            enqueue_destroy(std::move(detached), delta_bytes);
             return true;
         }
     }
@@ -569,37 +826,192 @@ bool server_prompt_cache::load(
             native_rollback_limit, lora_new);
 }
 
-void server_prompt_cache::update() {
-    if (limit_size > 0) {
-        while (!states.empty() && accounted_size() > limit_size) {
-            SRV_WRN(" - cache accounted-payload limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().accounted_size() / (1024.0 * 1024.0));
+server_prompt_cache_update_stats server_prompt_cache::update() {
+    server_prompt_cache_update_stats stats;
+    const int64_t t_total_start = ggml_time_us();
+    const double cpu_start_ms = server_thread_cpu_time_ms();
 
-            states.pop_front();
+    // Phase 1: accounting (compute initial live_bytes and live_tokens once)
+    int64_t t_phase = t_total_start;
+    size_t live_bytes = accounted_size();
+    size_t live_tokens = n_tokens();
+    const size_t initial_pending_bytes = pending_free_bytes.load(std::memory_order_acquire);
+    stats.acct_ms = (ggml_time_us() - t_phase) / 1000.0;
+
+    // Phase 2: eviction selection (incremental bytes/tokens, protect shared-prefix junctions)
+    t_phase = ggml_time_us();
+    std::list<server_prompt_cache_state> detached;
+    size_t detached_bytes = 0;
+    size_t entries_evicted = 0;
+
+    const auto compute_limit_tokens_cur = [&](size_t cur_bytes, size_t cur_tokens) -> size_t {
+        if (limit_size == 0) {
+            return limit_tokens;
+        }
+        const float size_per_token = std::max<float>(1.0f, float(cur_bytes) / std::max<size_t>(1, cur_tokens));
+        return std::max<size_t>(limit_tokens, size_t(limit_size / size_per_token));
+    };
+
+    size_t limit_tokens_cur = compute_limit_tokens_cur(live_bytes, live_tokens);
+
+    const auto needs_size_eviction = [&]() -> bool {
+        if (limit_size == 0 || states.empty()) {
+            return false;
+        }
+        if (live_bytes > limit_size) {
+            return true;
+        }
+        return states.size() > 1 && (live_bytes + initial_pending_bytes > limit_size);
+    };
+
+    const auto needs_token_eviction = [&]() -> bool {
+        return limit_tokens > 0 && !states.empty() && live_tokens > limit_tokens_cur;
+    };
+
+    if (needs_size_eviction() || needs_token_eviction()) {
+        std::unordered_map<const void *, size_t> ckpt_refcounts;
+        for (const auto & state : states) {
+            std::unordered_set<const void *> seen;
+            for (const auto & ckpt : state.prompt.checkpoints) {
+                const auto & c = *ckpt;
+                if (!c.data_tgt.empty() && seen.insert(c.data_tgt.storage_id()).second) {
+                    ++ckpt_refcounts[c.data_tgt.storage_id()];
+                }
+                if (!c.data_dft.empty() && seen.insert(c.data_dft.storage_id()).second) {
+                    ++ckpt_refcounts[c.data_dft.storage_id()];
+                }
+                if (!c.data_spec.empty() && seen.insert(c.data_spec.data()).second) {
+                    ++ckpt_refcounts[c.data_spec.data()];
+                }
+            }
+        }
+
+        const auto is_shared_junction = [&](std::list<server_prompt_cache_state>::const_iterator cand) -> bool {
+            if (states.size() <= 1) {
+                return false;
+            }
+            for (const auto & ckpt : cand->prompt.checkpoints) {
+                const auto & c = *ckpt;
+                if ((!c.data_tgt.empty() && ckpt_refcounts[c.data_tgt.storage_id()] > 1) ||
+                    (!c.data_dft.empty() && ckpt_refcounts[c.data_dft.storage_id()] > 1) ||
+                    (!c.data_spec.empty() && ckpt_refcounts[c.data_spec.data()] > 1)) {
+                    return true;
+                }
+            }
+            const size_t cand_tokens = cand->prompt.tokens.size();
+            const size_t min_shared = std::min<size_t>(256, cand_tokens);
+            if (min_shared == 0) {
+                return false;
+            }
+            for (auto other = states.begin(); other != states.end(); ++other) {
+                if (other == cand) {
+                    continue;
+                }
+                if (cand->prompt.tokens.get_common_prefix(other->prompt.tokens) >= min_shared) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const auto detach_entry = [&](std::list<server_prompt_cache_state>::iterator it) {
+            size_t delta_bytes = it->data.size();
+            std::unordered_set<const void *> seen;
+            for (const auto & ckpt : it->prompt.checkpoints) {
+                const auto & c = *ckpt;
+                if (!c.data_tgt.empty() && seen.insert(c.data_tgt.storage_id()).second) {
+                    auto rc = ckpt_refcounts.find(c.data_tgt.storage_id());
+                    if (rc != ckpt_refcounts.end() && --(rc->second) == 0) {
+                        delta_bytes += c.data_tgt.size();
+                    }
+                }
+                if (!c.data_dft.empty() && seen.insert(c.data_dft.storage_id()).second) {
+                    auto rc = ckpt_refcounts.find(c.data_dft.storage_id());
+                    if (rc != ckpt_refcounts.end() && --(rc->second) == 0) {
+                        delta_bytes += c.data_dft.size();
+                    }
+                }
+                if (!c.data_spec.empty() && seen.insert(c.data_spec.data()).second) {
+                    auto rc = ckpt_refcounts.find(c.data_spec.data());
+                    if (rc != ckpt_refcounts.end() && --(rc->second) == 0) {
+                        delta_bytes += c.data_spec.size();
+                    }
+                }
+            }
+
+            const size_t delta_tokens = it->prompt.n_tokens();
+            live_bytes  = live_bytes  >= delta_bytes  ? (live_bytes  - delta_bytes)  : 0;
+            live_tokens = live_tokens >= delta_tokens ? (live_tokens - delta_tokens) : 0;
+            detached_bytes += delta_bytes;
+            ++entries_evicted;
+            limit_tokens_cur = compute_limit_tokens_cur(live_bytes, live_tokens);
+
+            SRV_WRN(" - cache budget eviction detaching entry (size = %.3f MiB, tokens = %zu)\n",
+                    delta_bytes / (1024.0 * 1024.0), delta_tokens);
+            detached.splice(detached.end(), states, it);
+        };
+
+        // Pass 1: evict non-junction entries oldest-first while sparing newest entry if possible.
+        for (auto it = states.begin(); it != states.end() && (needs_size_eviction() || needs_token_eviction()); ) {
+            if (states.size() > 1 && (std::next(it) == states.end() || is_shared_junction(it))) {
+                ++it;
+                continue;
+            }
+            auto to_evict = it++;
+            detach_entry(to_evict);
+        }
+
+        // Pass 2: if still over budget, evict remaining oldest entries first.
+        while (!states.empty() && (needs_size_eviction() || needs_token_eviction())) {
+            detach_entry(states.begin());
         }
     }
+    stats.evict_select_ms = (ggml_time_us() - t_phase) / 1000.0;
 
-    // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(accounted_size()) / (std::max<size_t>(1, n_tokens())));
-
-    // dynamically increase the token limit if it can fit in the memory limit
-    const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
-
-    if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().accounted_size() / (1024.0 * 1024.0));
-
-            states.pop_front();
-        }
+    // Phase 3: off-thread destruction handoff
+    t_phase = ggml_time_us();
+    if (!detached.empty()) {
+        enqueue_destroy(std::move(detached), detached_bytes);
     }
+    stats.destroy_ms = !detached.empty() || entries_evicted > 0 ? (ggml_time_us() - t_phase) / 1000.0 : 0.0;
+    stats.bytes_freed = detached_bytes;
+    stats.entries_evicted = entries_evicted;
+    stats.pending_free_bytes = pending_free_bytes.load(std::memory_order_acquire);
 
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), accounted_size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+    // Phase 4: logging
+    t_phase = ggml_time_us();
+    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est, pending_free: %.3f MiB)\n",
+            states.size(), live_bytes / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
+            limit_tokens, limit_tokens_cur, stats.pending_free_bytes / (1024.0 * 1024.0));
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.accounted_size() / (1024.0 * 1024.0));
+                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(),
+                state.accounted_size() / (1024.0 * 1024.0));
     }
+
+    stats.log_ms = (ggml_time_us() - t_phase) / 1000.0;
+    stats.total_ms = (ggml_time_us() - t_total_start) / 1000.0;
+    stats.thread_cpu_ms = std::max(0.0, server_thread_cpu_time_ms() - cpu_start_ms);
+
+    if (entries_evicted > 0 || stats.pending_free_bytes > 0) {
+        SRV_INF("[BEEHIVE_CACHE_MAINT] acct_ms=%.2f evict_select_ms=%.2f destroy_ms=%.2f log_ms=%.2f total_ms=%.2f cpu_ms=%.2f bytes_freed=%zu entries_evicted=%zu pending_free_bytes=%zu pending_free_mib=%.2f\n",
+                stats.acct_ms, stats.evict_select_ms, stats.destroy_ms, stats.log_ms,
+                stats.total_ms, stats.thread_cpu_ms, stats.bytes_freed,
+                stats.entries_evicted, stats.pending_free_bytes,
+                stats.pending_free_bytes / (1024.0 * 1024.0));
+    } else {
+        SRV_TRC("[BEEHIVE_CACHE_MAINT] acct_ms=%.2f evict_select_ms=%.2f destroy_ms=%.2f log_ms=%.2f total_ms=%.2f cpu_ms=%.2f bytes_freed=%zu entries_evicted=%zu pending_free_bytes=%zu pending_free_mib=%.2f\n",
+                stats.acct_ms, stats.evict_select_ms, stats.destroy_ms, stats.log_ms,
+                stats.total_ms, stats.thread_cpu_ms, stats.bytes_freed,
+                stats.entries_evicted, stats.pending_free_bytes,
+                stats.pending_free_bytes / (1024.0 * 1024.0));
+    }
+
+    stats.log_ms = (ggml_time_us() - t_phase) / 1000.0;
+    stats.total_ms = (ggml_time_us() - t_total_start) / 1000.0;
+    stats.thread_cpu_ms = std::max(0.0, server_thread_cpu_time_ms() - cpu_start_ms);
+    return stats;
 }
 
 size_t server_prompt_live_native_restorable(const server_prompt & prompt, const server_tokens & requested,

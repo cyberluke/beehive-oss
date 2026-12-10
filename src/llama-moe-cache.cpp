@@ -152,9 +152,12 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
-    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
+    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor; cold prefill slots (crf < 1) map to class 0
     int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
+        if (key < 0 || (size_t) key >= crf.size() || crf[key] < 1.0f) {
+            return 0;
+        }
+        return std::max(0, std::min(n_class - 1, (int) std::log2(crf[key])));
     }
 
     // the CRF of a key, decayed by the time since its last use
@@ -494,6 +497,22 @@ static moe_device_lru_mode parse_device_lru_mode() {
     return MOE_DEVICE_LRU_ON;
 }
 
+static llama_lw_cache_policy parse_lw_cache_policy() {
+    const char * env = std::getenv("BEEHIVE_LW_CACHE_POLICY");
+    if (env == nullptr || *env == '\0' || std::strcmp(env, "auto") == 0 ||
+            std::strcmp(env, "2") == 0 || std::strcmp(env, "admit") == 0) {
+        return LLAMA_LW_CACHE_ADMIT;
+    }
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+        return LLAMA_LW_CACHE_OFF;
+    }
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "fixed") == 0) {
+        return LLAMA_LW_CACHE_FIXED;
+    }
+    LLAMA_LOG_WARN("%s: unknown BEEHIVE_LW_CACHE_POLICY='%s', defaulting to admit\n", __func__, env);
+    return LLAMA_LW_CACHE_ADMIT;
+}
+
 static bool parse_env_bool_default(const char * name, bool def) {
     const char * env = std::getenv(name);
     if (env == nullptr || *env == '\0' || std::strcmp(env, "auto") == 0) {
@@ -588,6 +607,18 @@ struct llama_moe_cache::impl {
             float   crf_score;
         };
         std::vector<displaced_entry> displaced_hot;
+
+        // layer-wise prefill retention state
+        std::vector<uint8_t> lw_resident;
+        bool                 has_lw_resident = false;
+        std::vector<int32_t> lw_admit_slots;
+        size_t               lw_admit_cursor      = 0;
+        size_t               lw_admit_budget      = 0;
+        size_t               lw_admitted          = 0;
+        size_t               lw_total_admitted    = 0;
+        size_t               lw_prepare_h2d_bytes = 0;
+        size_t               lw_batch_d2d_bytes   = 0;
+        size_t               lw_batch_h2d_bytes   = 0;
     };
 
     struct layer {
@@ -659,6 +690,7 @@ struct llama_moe_cache::impl {
     int32_t  elastic_mode       = -1;
     bool     elastic_enabled    = false;
     moe_device_lru_mode device_lru_mode = MOE_DEVICE_LRU_AUTO;
+    llama_lw_cache_policy lw_policy = LLAMA_LW_CACHE_OFF;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
@@ -686,6 +718,7 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t elastic_mode_in) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), elastic_mode(elastic_mode_in) {
         device_lru_mode = parse_device_lru_mode();
+        lw_policy       = parse_lw_cache_policy();
         const bool auto_env_on = parse_env_bool_default("BEEHIVE_MOE_CPU_SHARE_AUTO", true);
         const char * auto_env_raw = std::getenv("BEEHIVE_MOE_CPU_SHARE_AUTO");
         const bool force_auto = auto_env_raw != nullptr &&
@@ -871,6 +904,7 @@ struct llama_moe_cache::impl {
             }
             g.decode_slots = g.n_slots;
             g.active_slots = g.n_slots;
+            g.lw_resident.assign((size_t) g.n_slots, 0);
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -1371,12 +1405,15 @@ struct llama_moe_cache::impl {
             layer & l = layers[il];
             int32_t cached_cnt = 0;
             for (int32_t e = 0; e < n_expert; ++e) {
+                const int32_t prev_s = g.lru.slot_map[il][e];
                 const int32_t s = k2s[li * (size_t) n_expert + (size_t) e];
                 if (s >= 0 && s < g.active_slots) {
                     g.lru.slot_map[il][e] = s;
                     const int32_t key = g.lru.make_key(il, e);
                     g.lru.key_of[s] = key;
-                    if (g.lru.crf[key] < 1.0f) {
+                    // Only mark newly device-admitted slots as decode-hot (crf >= 1.0f);
+                    // prefill-placed cold slots sitting unchanged at prev_s keep their existing crf.
+                    if (prev_s != s && g.lru.crf[key] < 1.0f) {
                         g.lru.crf[key] = 1.0f;
                     }
                     if (g.lru.last_use[key] < 0) {
@@ -1525,7 +1562,7 @@ struct llama_moe_cache::impl {
         const binding & b = it->second;
         const int32_t ig = layers[b.il].ig;
         group & g = groups[ig];
-        if (backend != devices[g.id].backend) {
+        if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend)) {
             return 0;
         }
 
@@ -1535,11 +1572,11 @@ struct llama_moe_cache::impl {
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
+        if (slots == nullptr || slots[e] < 0 || slots[e] >= g.n_slots) {
             return 0;
         }
         int64_t n = 1;
-        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+        while (e + n <= last && slots[e + n] >= 0 && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
         }
 
@@ -1555,6 +1592,463 @@ struct llama_moe_cache::impl {
         stats_copy.bytes += ggml_nbytes(src_view);
 
         return n;
+    }
+
+    size_t upload_runs_to_banks(
+            group & g,
+            const layer & l,
+            ggml_backend_t copy_be,
+            const std::vector<moe_cache_lru::fill> & runs) {
+        size_t bytes = 0;
+        if (runs.empty()) {
+            return bytes;
+        }
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w = l.experts[ip];
+            if (llama_moe_cache_is_cpu_repack(w)) {
+                GGML_ABORT("llama_moe_cache: refusing to read repacked bytes from CPU_REPACK expert tensor %s", w->name);
+            }
+            ggml_tensor * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            for (size_t i = 0; i < runs.size(); ) {
+                size_t n = 1;
+                while (i + n < runs.size() &&
+                        runs[i + n].expert == runs[i].expert + (int32_t) n &&
+                        runs[i + n].slot   == runs[i].slot   + (int32_t) n) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(
+                        copy_be, bank,
+                        (const uint8_t *) w->data + (size_t) runs[i].expert * expert_size,
+                        (size_t) runs[i].slot * expert_size,
+                        n * expert_size);
+                bytes += n * expert_size;
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t scale_size = (size_t) rows * sizeof(float);
+                        ggml_backend_tensor_set_async(
+                                copy_be, scale_bank,
+                                l.scales[ip][k].data() + (size_t) runs[i].expert * (size_t) rows,
+                                (size_t) runs[i].slot * scale_size,
+                                n * scale_size);
+                        bytes += n * scale_size;
+                    }
+                }
+                i += n;
+            }
+        }
+        return bytes;
+    }
+
+    size_t lw_prepare(ggml_backend_t bc, llama_lw_cache_policy policy) {
+        lw_policy = policy;
+        size_t total_resident = 0;
+
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            g.lw_admit_slots.clear();
+            g.lw_admit_cursor      = 0;
+            g.lw_admit_budget      = 0;
+            g.lw_admitted          = 0;
+            g.lw_prepare_h2d_bytes = 0;
+            g.lw_batch_d2d_bytes   = 0;
+            g.lw_batch_h2d_bytes   = 0;
+
+            if (g.active_slots <= 0 || g.layers.empty()) {
+                continue;
+            }
+
+            if (g.device_lru_dirty) {
+                sync_device_to_host((int32_t) ig);
+            }
+
+            device & d = devices[g.id];
+            ggml_backend_t copy_be = (bc != nullptr && ggml_backend_get_device(bc) == ggml_backend_get_device(d.backend))
+                ? bc
+                : d.backend;
+
+            if (policy != LLAMA_LW_CACHE_OFF && copy_be != d.backend) {
+                if (d.sync_event) {
+                    ggml_backend_event_record(d.sync_event.get(), d.backend);
+                    ggml_backend_event_wait(copy_be, d.sync_event.get());
+                } else {
+                    ggml_backend_synchronize(d.backend);
+                }
+            }
+
+            if (policy == LLAMA_LW_CACHE_FIXED) {
+                const int32_t n_layers = (int32_t) g.layers.size();
+                const int32_t n_expert = (int32_t) g.ref[0]->ne[2];
+                const int32_t base     = g.active_slots / n_layers;
+                const int32_t rem      = g.active_slots % n_layers;
+
+                std::vector<int32_t> target_k(n_layers);
+                for (int32_t li = 0; li < n_layers; ++li) {
+                    target_k[li] = std::min<int32_t>(n_expert, base + (li < rem ? 1 : 0));
+                }
+
+                std::vector<int32_t> free_slots;
+                std::vector<int32_t> reclaim_slots;
+                std::vector<int32_t> kept_per_layer(n_layers, 0);
+                for (int32_t s = 0; s < g.active_slots; ++s) {
+                    const int32_t key = g.lru.key_of[s];
+                    if (key < 0) {
+                        free_slots.push_back(s);
+                    } else {
+                        const int32_t il = g.lru.key_layer(key);
+                        const int32_t ex = g.lru.key_expert(key);
+                        const int32_t li = layers[il].idx_in_group;
+                        if (g.lru.crf[key] >= 1.0f) {
+                            if (li >= 0 && li < n_layers) {
+                                kept_per_layer[li]++;
+                            }
+                            g.lw_resident[s] = 1;
+                            g.has_lw_resident = true;
+                        } else if (li >= 0 && li < n_layers && ex < target_k[li]) {
+                            kept_per_layer[li]++;
+                            g.lw_resident[s] = 1;
+                            g.has_lw_resident = true;
+                        } else {
+                            reclaim_slots.push_back(s);
+                        }
+                    }
+                }
+
+                std::vector<int32_t> avail_slots;
+                avail_slots.reserve(free_slots.size() + reclaim_slots.size());
+                avail_slots.insert(avail_slots.end(), free_slots.begin(), free_slots.end());
+                avail_slots.insert(avail_slots.end(), reclaim_slots.begin(), reclaim_slots.end());
+
+                std::vector<std::vector<int32_t>> missing_per_layer(n_layers);
+                size_t total_missing = 0;
+                for (int32_t li = 0; li < n_layers; ++li) {
+                    const int32_t il = g.layers[li];
+                    for (int32_t e = 0; e < target_k[li]; ++e) {
+                        const int32_t cur_s = g.lru.slot_map[il][e];
+                        if (cur_s < 0 || cur_s >= g.active_slots) {
+                            missing_per_layer[li].push_back(e);
+                            total_missing++;
+                        }
+                    }
+                }
+
+                // If decode-hot slots skewed a layer above target_k[li], balance total resident count per layer
+                while (total_missing > avail_slots.size()) {
+                    int32_t best_li    = -1;
+                    int32_t best_total = -1;
+                    for (int32_t li = 0; li < n_layers; ++li) {
+                        if (missing_per_layer[li].empty()) {
+                            continue;
+                        }
+                        const int32_t tot = kept_per_layer[li] + (int32_t) missing_per_layer[li].size();
+                        if (tot > best_total) {
+                            best_total = tot;
+                            best_li    = li;
+                        }
+                    }
+                    if (best_li < 0) {
+                        break;
+                    }
+                    missing_per_layer[best_li].pop_back();
+                    total_missing--;
+                }
+
+                size_t cursor = 0;
+                for (int32_t li = 0; li < n_layers; ++li) {
+                    const int32_t il = g.layers[li];
+                    layer & l = layers[il];
+                    const auto & miss = missing_per_layer[li];
+                    if (miss.empty()) {
+                        continue;
+                    }
+                    std::vector<moe_cache_lru::fill> batch_fills;
+                    batch_fills.reserve(miss.size());
+                    for (int32_t e : miss) {
+                        GGML_ASSERT(cursor < avail_slots.size());
+                        const int32_t s = avail_slots[cursor++];
+                        const int32_t old_key = g.lru.key_of[s];
+                        if (old_key >= 0) {
+                            const int32_t ev_il = g.lru.key_layer(old_key);
+                            const int32_t ev_ex = g.lru.key_expert(old_key);
+                            g.lru.slot_map[ev_il][ev_ex] = g.lru.empty;
+                            layers[ev_il].n_cached_experts--;
+                            layers[ev_il].slot_map_dirty = true;
+                        } else {
+                            g.lru.n_filled++;
+                        }
+                        const int32_t new_key = g.lru.make_key(il, e);
+                        g.lru.key_of[s]        = new_key;
+                        g.lru.slot_map[il][e]  = s;
+                        g.lru.move(s, g.lru.crf[new_key] >= 1.0f ? g.lru.class_of(new_key) : 0);
+                        g.lw_resident[s]       = 1;
+                        g.has_lw_resident      = true;
+                        l.n_cached_experts++;
+                        l.slot_map_dirty       = true;
+                        g.host_lru_dirty_for_device = true;
+                        batch_fills.push_back({ e, s });
+                    }
+                    const size_t h2d_b = upload_runs_to_banks(g, l, copy_be, batch_fills);
+                    g.lw_prepare_h2d_bytes += h2d_b;
+                    g.lw_batch_h2d_bytes   += h2d_b;
+                    g.lw_admitted          += batch_fills.size();
+                    g.lw_total_admitted    += batch_fills.size();
+                }
+            } else if (policy == LLAMA_LW_CACHE_ADMIT) {
+                std::vector<int32_t> cold_slots;
+                for (int32_t s = 0; s < g.active_slots; ++s) {
+                    const int32_t key = g.lru.key_of[s];
+                    if (key < 0) {
+                        g.lw_admit_slots.push_back(s);
+                    } else if (g.lru.crf[key] < 1.0f && !g.lw_resident[s]) {
+                        cold_slots.push_back(s);
+                    }
+                }
+                g.lw_admit_slots.insert(g.lw_admit_slots.end(), cold_slots.begin(), cold_slots.end());
+                g.lw_admit_budget = g.lw_admit_slots.size();
+                g.lw_admit_cursor = 0;
+            }
+
+            total_resident += (size_t) std::max<int32_t>(0, g.lru.n_filled);
+        }
+
+        return total_resident;
+    }
+
+    int64_t copy_or_admit_experts(
+            ggml_backend_t backend,
+            const ggml_tensor * w,
+            ggml_tensor * dst,
+            int64_t e,
+            int64_t last,
+            size_t * out_admitted,
+            size_t * out_h2d_bytes) {
+        if (out_admitted) {
+            *out_admitted = 0;
+        }
+        if (out_h2d_bytes) {
+            *out_h2d_bytes = 0;
+        }
+        if (llama_moe_cache_is_cpu_repack(w)) {
+            GGML_ABORT("llama_moe_cache: refusing to copy CPU_REPACK expert tensor %s", w->name);
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return 0;
+        }
+        const binding & b = it->second;
+        layer & l = layers[b.il];
+        const int32_t ig = l.ig;
+        group & g = groups[ig];
+        if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend)) {
+            return 0;
+        }
+
+        if (g.device_lru_dirty) {
+            sync_device_to_host(ig);
+        }
+
+        const int32_t * slots = g.lru.slot_map[b.il];
+        if (slots == nullptr || g.active_slots <= 0) {
+            return 0;
+        }
+
+        // 1. Cache hit path: copy contiguous cached experts D2D to dst
+        if (slots[e] >= 0 && slots[e] < g.active_slots) {
+            int64_t n = 1;
+            if (lw_policy != LLAMA_LW_CACHE_OFF) {
+                g.lw_resident[slots[e]] = 1;
+                g.has_lw_resident = true;
+            }
+            while (e + n <= last && slots[e + n] >= 0 && slots[e + n] < g.active_slots && slots[e + n] == slots[e] + n) {
+                if (lw_policy != LLAMA_LW_CACHE_OFF) {
+                    g.lw_resident[slots[e + n]] = 1;
+                }
+                n++;
+            }
+
+            ggml_tensor * bank = g.banks[b.ip];
+            ggml_reset(ctx_views.get());
+            ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
+            ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+            ggml_backend_view_init(src_view);
+            ggml_backend_view_init(dst_view);
+            ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+
+            const size_t d2d_b = ggml_nbytes(src_view);
+            stats_copy.hits      += (size_t) n;
+            stats_copy.bytes     += d2d_b;
+            g.lw_batch_d2d_bytes += d2d_b;
+            return n;
+        }
+
+        // 2. Admission miss path under LLAMA_LW_CACHE_ADMIT while admit_budget remains
+        if (lw_policy != LLAMA_LW_CACHE_ADMIT || g.lw_admit_cursor >= g.lw_admit_budget) {
+            return 0;
+        }
+
+        const size_t rem_budget = g.lw_admit_budget - g.lw_admit_cursor;
+        const int32_t s0 = g.lw_admit_slots[g.lw_admit_cursor];
+        int64_t n = 1;
+        while (n < (int64_t) rem_budget &&
+                e + n <= last &&
+                (slots[e + n] < 0 || slots[e + n] >= g.active_slots) &&
+                g.lw_admit_slots[g.lw_admit_cursor + (size_t) n] == s0 + (int32_t) n) {
+            n++;
+        }
+
+        std::vector<moe_cache_lru::fill> fills_run;
+        fills_run.reserve((size_t) n);
+        for (int64_t k = 0; k < n; ++k) {
+            const int32_t ex = (int32_t) (e + k);
+            const int32_t s  = s0 + (int32_t) k;
+            const int32_t old_key = g.lru.key_of[s];
+            if (old_key >= 0) {
+                const int32_t ev_il = g.lru.key_layer(old_key);
+                const int32_t ev_ex = g.lru.key_expert(old_key);
+                g.lru.slot_map[ev_il][ev_ex] = g.lru.empty;
+                layers[ev_il].n_cached_experts--;
+                layers[ev_il].slot_map_dirty = true;
+            } else {
+                g.lru.n_filled++;
+            }
+            const int32_t new_key = g.lru.make_key(b.il, ex);
+            g.lru.key_of[s]       = new_key;
+            g.lru.slot_map[b.il][ex] = s;
+            g.lru.move(s, g.lru.crf[new_key] >= 1.0f ? g.lru.class_of(new_key) : 0);
+            g.lw_resident[s]      = 1;
+            g.has_lw_resident     = true;
+            l.n_cached_experts++;
+            l.slot_map_dirty      = true;
+            g.host_lru_dirty_for_device = true;
+            fills_run.push_back({ ex, s });
+        }
+
+        g.lw_admit_cursor   += (size_t) n;
+        g.lw_admitted       += (size_t) n;
+        g.lw_total_admitted += (size_t) n;
+
+        // Populate all expert banks & scale banks for [e .. e+n) into [s0 .. s0+n), then D2D -> dst
+        const size_t h2d_b = upload_runs_to_banks(g, l, backend, fills_run);
+        g.lw_batch_h2d_bytes += h2d_b;
+
+        ggml_tensor * bank = g.banks[b.ip];
+        ggml_reset(ctx_views.get());
+        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], (size_t) s0 * bank->nb[2]);
+        ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  (size_t) e  * dst->nb[2]);
+        ggml_backend_view_init(src_view);
+        ggml_backend_view_init(dst_view);
+        ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+
+        const size_t d2d_b = ggml_nbytes(src_view);
+        stats_copy.hits      += (size_t) n;
+        stats_copy.bytes     += d2d_b;
+        g.lw_batch_d2d_bytes += d2d_b;
+
+        if (out_admitted) {
+            *out_admitted = (size_t) n;
+        }
+        if (out_h2d_bytes) {
+            *out_h2d_bytes = h2d_b;
+        }
+        return n;
+    }
+
+    void lw_finish(ggml_backend_t bc) {
+        bool any_dirty = false;
+        for (const group & g : groups) {
+            if (g.active_slots <= 0) {
+                continue;
+            }
+            if (g.host_lru_dirty_for_device) {
+                any_dirty = true;
+                break;
+            }
+            for (int32_t il : g.layers) {
+                if (layers[il].slot_map_dirty) {
+                    any_dirty = true;
+                    break;
+                }
+            }
+            if (any_dirty) {
+                break;
+            }
+        }
+        if (!any_dirty && lw_policy == LLAMA_LW_CACHE_OFF) {
+            return;
+        }
+        if (bc != nullptr) {
+            ggml_backend_synchronize(bc);
+        }
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.active_slots <= 0) {
+                continue;
+            }
+            const device & d = devices[g.id];
+            if (bc == nullptr || ggml_backend_get_device(bc) != ggml_backend_get_device(d.backend)) {
+                ggml_backend_synchronize(d.backend);
+            }
+            for (int32_t il : g.layers) {
+                layer & l = layers[il];
+                if (l.device_slot_map != nullptr && l.slot_map_dirty) {
+                    ggml_backend_tensor_set_async(d.backend, l.device_slot_map, l.slot_map->data, 0, ggml_nbytes(l.device_slot_map));
+                    l.slot_map_dirty = false;
+                    stats_io.h2d_slot_map_bytes += ggml_nbytes(l.slot_map);
+                }
+            }
+            if (g.device_lru != nullptr && g.host_lru_dirty_for_device) {
+                sync_host_to_device((int32_t) ig);
+            }
+        }
+    }
+
+    llama_moe_cache_lw_stats get_lw_stats() const {
+        llama_moe_cache_lw_stats out;
+        out.policy = lw_policy;
+        for (const group & g : groups) {
+            const size_t res = (size_t) std::max<int32_t>(0, g.lru.n_filled);
+            out.resident_slots       += res;
+            out.resident_bytes       += res * g.total_slot_bytes;
+            out.admitted_count       += g.lw_admitted;
+            out.total_admitted_count += g.lw_total_admitted;
+            out.active_slots         += (size_t) std::max<int32_t>(0, g.active_slots);
+            out.admit_budget         += g.lw_admit_budget;
+            out.prepare_h2d_bytes    += g.lw_prepare_h2d_bytes;
+            out.batch_d2d_bytes      += g.lw_batch_d2d_bytes;
+            out.batch_h2d_bytes      += g.lw_batch_h2d_bytes;
+        }
+        return out;
+    }
+
+    int32_t get_expert_slot(int32_t il, int32_t e) const {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return -1;
+        }
+        const group & g = groups[layers[il].ig];
+        if (g.device_lru_dirty) {
+            const_cast<impl *>(this)->sync_device_to_host(layers[il].ig);
+        }
+        const int32_t * slots = g.lru.slot_map[il];
+        if (slots == nullptr || e < 0 || e >= g.lru.n_expert) {
+            return -1;
+        }
+        const int32_t s = slots[e];
+        return (s >= 0 && s < g.active_slots) ? s : -1;
+    }
+
+    float get_expert_crf(int32_t il, int32_t e) const {
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return 0.0f;
+        }
+        const group & g = groups[layers[il].ig];
+        if (g.device_lru_dirty) {
+            const_cast<impl *>(this)->sync_device_to_host(layers[il].ig);
+        }
+        if (e < 0 || e >= g.lru.n_expert) {
+            return 0.0f;
+        }
+        return g.lru.crf[g.lru.make_key(il, e)];
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -1927,6 +2421,8 @@ struct llama_moe_cache::impl {
                 const int32_t tail_ex = g.lru.key_expert(tail_key);
                 g.lru.key_of[s_surv] = tail_key;
                 g.lru.key_of[s_tail] = -1;
+                g.lw_resident[s_surv] = g.lw_resident[s_tail];
+                g.lw_resident[s_tail] = 0;
                 g.lru.slot_map[tail_il][tail_ex] = s_surv;
                 layers[tail_il].slot_map_dirty = true;
                 g.lru.move(s_surv, g.lru.class_of(tail_key));
@@ -1948,6 +2444,7 @@ struct llama_moe_cache::impl {
                     layers[tail_il].n_cached_experts--;
                     layers[tail_il].slot_map_dirty = true;
                     g.lru.key_of[s_tail] = -1;
+                    g.lw_resident[s_tail] = 0;
                     g.lru.n_filled--;
                 }
             }
@@ -2310,6 +2807,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    if (n_tokens <= impl::max_batch) {
+        auto & gr = const_cast<impl *>(pimpl.get())->groups[pimpl->layers[il].ig];
+        if (gr.has_lw_resident) {
+            std::fill(gr.lw_resident.begin(), gr.lw_resident.end(), 0);
+            gr.has_lw_resident = false;
+        }
+    }
     if (n_tokens > 32) {
         pimpl->stats_io.wide64_lookups++;
     }
@@ -2411,6 +2915,40 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::set_lw_policy(llama_lw_cache_policy policy) {
+    pimpl->lw_policy = policy;
+}
+
+llama_lw_cache_policy llama_moe_cache::get_lw_policy() const {
+    return pimpl->lw_policy;
+}
+
+size_t llama_moe_cache::lw_prepare(ggml_backend_t bc, llama_lw_cache_policy policy) {
+    return pimpl->lw_prepare(bc, policy);
+}
+
+int64_t llama_moe_cache::copy_or_admit_experts(
+        ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
+        int64_t e, int64_t last, size_t * out_admitted, size_t * out_h2d_bytes) {
+    return pimpl->copy_or_admit_experts(backend, w, dst, e, last, out_admitted, out_h2d_bytes);
+}
+
+void llama_moe_cache::lw_finish(ggml_backend_t bc) {
+    pimpl->lw_finish(bc);
+}
+
+llama_moe_cache_lw_stats llama_moe_cache::get_lw_stats() const {
+    return pimpl->get_lw_stats();
+}
+
+int32_t llama_moe_cache::get_expert_slot(int32_t il, int32_t e) const {
+    return pimpl->get_expert_slot(il, e);
+}
+
+float llama_moe_cache::get_expert_crf(int32_t il, int32_t e) const {
+    return pimpl->get_expert_crf(il, e);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

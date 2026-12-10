@@ -358,6 +358,29 @@ bool llama_memory_hybrid_context::next() {
     return true;
 }
 
+bool llama_memory_hybrid_context::rewind() {
+    if (ubatches.empty()) {
+        return false;
+    }
+
+    if (!ctx_attn->rewind() || !ctx_recr->rewind()) {
+        return false;
+    }
+
+    i_next = 0;
+
+    return true;
+}
+
+void llama_memory_hybrid_context::set_layerwise(bool active) {
+    if (ctx_attn) {
+        ctx_attn->set_layerwise(active);
+    }
+    if (ctx_recr) {
+        ctx_recr->set_layerwise(active);
+    }
+}
+
 bool llama_memory_hybrid_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 

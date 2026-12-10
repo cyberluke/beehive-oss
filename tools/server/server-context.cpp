@@ -448,8 +448,18 @@ struct server_slot {
         spec_ckpt.clear();
     }
 
-    server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache) const {
+    server_prompt_cache_state * prompt_save(
+            server_prompt_cache & prompt_cache,
+            int32_t reuse_alignment = 1,
+            bool evicting_slot = true) const {
         if (prompt.tokens.size() == 0) {
+            return nullptr;
+        }
+
+        const size_t short_append_skip = evicting_slot ? 0 : 256;
+        if (prompt_cache.has_covering_entry(prompt, reuse_alignment, short_append_skip)) {
+            SLT_TRC(*this, "skipping redundant prompt cache save (n_tokens = %zu, evicting = %d)\n",
+                    prompt.tokens.size(), evicting_slot ? 1 : 0);
             return nullptr;
         }
 
@@ -618,7 +628,7 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
-        if (can_speculate()) {
+        if (spec) {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
@@ -757,7 +767,19 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        if (!spec) {
+            return false;
+        }
+        if (task) {
+            if (!task->params.speculative_enabled) {
+                return false;
+            }
+            if (task->params.speculative.draft_n_max_explicit &&
+                    common_speculative_n_max(&task->params.speculative) <= 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool uses_dflash() const {
@@ -842,6 +864,10 @@ struct server_slot {
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
+        }
+
+        if (task->params.speculative.draft_n_max_explicit) {
+            n_draft_max = std::min(n_draft_max, common_speculative_n_max(&task->params.speculative));
         }
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
@@ -1706,6 +1732,7 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+                params_base.speculative.draft.target_model_path = params_base.model.path;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1864,6 +1891,17 @@ private:
                 ctx_dft != nullptr, common_speculative_draft_memory_is_shared(spec.get()));
         ctx_dft_seq_rm_type = draft_owns_state ?
                 common_context_can_seq_rm(ctx_dft) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+        if (spec && (uses_mtp() || std::find(params_base.speculative.types.begin(),
+                params_base.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params_base.speculative.types.end())) {
+            SRV_INF("[BEEHIVE_MTP_BREAKDOWN] server n_slots=%d n_busy_max=%d draft_owns_state=%s shared_mem=%s n_rs_seq=%u "
+                    "(shared_across_n_slots: weights/compute_scratch/layer_inp_dev; scaled_per_n_seq: per_seq_state/h_nextn_dev_seq/n_rs_seq)\n",
+                    params_base.n_parallel,
+                    params_base.speculative.n_busy_max,
+                    draft_owns_state ? "yes" : "no",
+                    common_speculative_draft_memory_is_shared(spec.get()) ? "yes" : "no",
+                    ctx_tgt ? llama_n_rs_seq(ctx_tgt) : 0u);
+        }
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
@@ -2164,15 +2202,45 @@ private:
 
     // Save idle slots to RAM before releasing their unified KV cells.
     void cache_idle_slots(int32_t id_slot_keep = -1) {
-        if (!params_base.cache_idle_slots || !prompt_cache) {
+        if (!prompt_cache) {
             return;
         }
 
+        // Prophylactic unified-KV clearing (id_slot_keep == -1) only fires when
+        // unified KV headroom drops below threshold; explicit OOM retries
+        // (id_slot_keep >= 0) always proceed unconditionally.
+        if (params_base.kv_unified && id_slot_keep == -1) {
+            int64_t used_cells = 0;
+            llama_memory_t mem = llama_get_memory(ctx_tgt);
+            for (const auto & slot : slots) {
+                int64_t slot_cells = slot.prompt.n_tokens();
+                if (mem) {
+                    const llama_pos pos_max = llama_memory_seq_pos_max(mem, slot.id);
+                    if (pos_max >= 0) {
+                        slot_cells = std::max<int64_t>(slot_cells, int64_t(pos_max) + 1);
+                    }
+                }
+                if (slot.is_processing() && slot.task) {
+                    slot_cells = std::max<int64_t>(slot_cells, slot.task->n_tokens());
+                }
+                used_cells += slot_cells;
+            }
+            const int64_t total_cells = n_ctx > 0 ? int64_t(n_ctx) : int64_t(llama_n_ctx(ctx_tgt));
+            const int64_t free_cells = total_cells - used_cells;
+            if (total_cells > 0 && free_cells >= 4096 && used_cells <= (total_cells * 85) / 100) {
+                SRV_TRC("skipping prophylactic cache_idle_slots (used_cells = %" PRId64 ", free_cells = %" PRId64 ", n_ctx = %" PRId64 ")\n",
+                        used_cells, free_cells, total_cells);
+                return;
+            }
+        }
+
+        const int32_t reuse_alignment = prompt_reuse_alignment();
+        const bool evicting_slot = params_base.kv_unified;
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (slot.prompt_save(*prompt_cache, reuse_alignment, evicting_slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                     // KVarN can reject a snapshot while another sequence owns its stream.
@@ -2196,7 +2264,7 @@ private:
         const int32_t reuse_alignment = prompt_reuse_alignment();
         const int64_t t_start = ggml_time_us();
         int64_t t_phase = t_start;
-        const auto * admitted = slot.prompt_save(*prompt_cache);
+        const auto * admitted = slot.prompt_save(*prompt_cache, reuse_alignment, /*evicting_slot=*/true);
         slot.stats.cache_ram_save_ms = (ggml_time_us() - t_phase) / 1000.0;
 
         t_phase = ggml_time_us();
@@ -2220,9 +2288,20 @@ private:
         slot.stats.cache_ram_load_ms = (ggml_time_us() - t_phase) / 1000.0;
 
         t_phase = ggml_time_us();
-        prompt_cache->update();
+        const auto maint = prompt_cache->update();
         slot.stats.cache_ram_update_ms = (ggml_time_us() - t_phase) / 1000.0;
-        SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        const double total_ms = (ggml_time_us() - t_start) / 1000.0;
+        SRV_TRC("prompt cache update took save=%.2f ms, load=%.2f ms, maint=%.2f ms [acct=%.2f, evict_sel=%.2f, detach_destroy=%.2f, log=%.2f, cpu=%.2f, freed_mib=%.2f], total=%.2f ms\n",
+                slot.stats.cache_ram_save_ms,
+                slot.stats.cache_ram_load_ms,
+                slot.stats.cache_ram_update_ms,
+                maint.acct_ms,
+                maint.evict_select_ms,
+                maint.destroy_ms,
+                maint.log_ms,
+                maint.thread_cpu_ms,
+                maint.bytes_freed / (1024.0 * 1024.0),
+                total_ms);
     }
 
     // return true if at least one slot has been cleared
@@ -2450,7 +2529,18 @@ private:
                 task.params.speculative.types.begin(),
                 task.params.speculative.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task.params.speculative.types.end();
-        if (slot.can_speculate() && (task_uses_dflash || task_uses_ngram || task_uses_suffix || task_uses_mtp)) {
+        const bool task_spec_enabled = task.params.speculative_enabled &&
+                (!task.params.speculative.draft_n_max_explicit || common_speculative_n_max(&task.params.speculative) > 0);
+        if (slot.spec && task.params.speculative.draft_n_max_explicit) {
+            const int32_t spec_n_max = common_speculative_n_max(slot.spec);
+            task.params.speculative.draft.n_max = std::min(task.params.speculative.draft.n_max, spec_n_max);
+            task.params.speculative.suffix.n_max = std::min(task.params.speculative.suffix.n_max, spec_n_max);
+            task.params.speculative.ngram_mod.n_max = std::min(task.params.speculative.ngram_mod.n_max, spec_n_max);
+            task.params.speculative.ngram_simple.size_m = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_simple.size_m, spec_n_max);
+            task.params.speculative.ngram_map_k.size_m = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_map_k.size_m, spec_n_max);
+            task.params.speculative.ngram_map_k4v.size_m = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_map_k4v.size_m, spec_n_max);
+        }
+        if (slot.can_speculate() && task_spec_enabled && (task_uses_dflash || task_uses_ngram || task_uses_suffix || task_uses_mtp)) {
             if (common_speculative_adaptive_dm_supported(slot.spec)) {
                 slot.adaptive_dm.configure(task.params.speculative);
                 slot.adaptive_dm.dm_gate_only = common_speculative_adaptive_dm_gate_only(slot.spec);
@@ -3258,6 +3348,17 @@ private:
                 })) {
             return; // this prefix's state was already captured before its suffix was replayed
         }
+        if (n_tokens_cur == 0 && !slot.prompt.checkpoints.empty()) {
+            int64_t latest_ckpt_tokens = 0;
+            for (const auto & cur : slot.prompt.checkpoints) {
+                if (cur && cur->n_tokens <= n_tokens_checkpoint) {
+                    latest_ckpt_tokens = std::max(latest_ckpt_tokens, cur->n_tokens);
+                }
+            }
+            if (latest_ckpt_tokens > 0 && n_tokens_checkpoint < latest_ckpt_tokens + 256) {
+                return;
+            }
+        }
         if (!prompt_reuse_boundary_is_stable(n_tokens_checkpoint)) {
             SLT_TRC(slot,
                     "skipping non-descriptor KVarN checkpoint boundary (n_tokens = %" PRId64 ", alignment = %d)\n",
@@ -3336,9 +3437,19 @@ private:
             return;
         }
         const int64_t n_tokens = slot.prompt.n_tokens();
-        if (n_tokens <= 0 || (!slot.prompt.checkpoints.empty() &&
-                n_tokens < slot.prompt.checkpoints.back()->n_tokens + 16)) {
+        if (n_tokens <= 0) {
             return;
+        }
+        if (!slot.prompt.checkpoints.empty()) {
+            int64_t latest_ckpt_tokens = 0;
+            for (const auto & cur : slot.prompt.checkpoints) {
+                if (cur && cur->n_tokens <= n_tokens) {
+                    latest_ckpt_tokens = std::max(latest_ckpt_tokens, cur->n_tokens);
+                }
+            }
+            if (latest_ckpt_tokens > 0 && n_tokens < latest_ckpt_tokens + 256) {
+                return;
+            }
         }
         const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
         const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
@@ -5040,27 +5151,26 @@ private:
                                 const bool use_live_plan = main_planned && draft_planned &&
                                         main_p1 < 0 && (!slot.draft_owns_state || draft_p1 < 0) &&
                                         common_p0 > 0 && common_p0 <= pos_plan;
+                                const bool slot_uses_mtp = uses_mtp() && slot.can_speculate();
                                 const bool extends_complete_prompt = n_past_plan == slot.prompt.n_tokens();
-                                const bool mtp_can_live_rollback = !uses_mtp() ||
+                                const bool mtp_can_live_rollback = !slot_uses_mtp ||
                                         (use_live_plan && common_speculative_can_rollback(spec.get(), slot.id, common_p0));
                                 // MTP's pending target hidden row belongs to the previous
                                 // position, not to the live KV suffix. Use bounded MTP history
                                 // when available; otherwise restore target, draft and MTP state together.
                                 const bool state_required = (!extends_complete_prompt && !use_live_plan) ||
-                                        (uses_mtp() && !extends_complete_prompt && !mtp_can_live_rollback);
+                                        (slot_uses_mtp && !extends_complete_prompt && !mtp_can_live_rollback);
                                 if (server_prompt_reuse_requires_checkpoint_search(
-                                            state_required, pos_min, pos_min_thold)) {
+                                             state_required, pos_min, pos_min_thold)) {
                                     // Prefer the memory implementation's native suffix plan before
                                     // restoring a durable checkpoint.  Standard/SWA memory commonly
                                     // returns the exact requested boundary; structured KVarN may
-                                    // return an earlier complete boundary.  Both are safer and
-                                    // cheaper than checkpoint restoration when every target/draft
-                                    // child has already validated the same positive boundary.
+                                    // roll back to an earlier descriptor boundary cleanly.
                                     if (use_live_plan && mtp_can_live_rollback) {
                                         const bool exact_live_plan = common_p0 == pos_plan;
                                         pos_next = common_p0;
                                         n_past = slot.prompt.tokens.size_up_to_pos(pos_next);
-                                        if (uses_mtp() && !common_speculative_rollback(spec.get(), slot.id, pos_next)) {
+                                        if (slot_uses_mtp && !common_speculative_rollback(spec.get(), slot.id, pos_next)) {
                                             SLT_WRN(slot, "MTP live rollback failed at pos_next=%d\n", pos_next);
                                         }
                                         slot.prompt_cache_source = "live_plan";
@@ -6526,6 +6636,31 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->logit_bias_eog,
                     data);
+
+            if (data.contains("speculative") && !data.at("speculative").is_null()) {
+                if (!data.at("speculative").is_boolean()) {
+                    throw std::invalid_argument("Field 'speculative': must be a boolean");
+                }
+                task.params.speculative_enabled = data.at("speculative").get<bool>();
+            }
+            if (data.contains("speculative_n_max") && !data.at("speculative_n_max").is_null()) {
+                if (!data.at("speculative_n_max").is_number_integer()) {
+                    throw std::invalid_argument("Field 'speculative_n_max': must be an integer");
+                }
+                const int32_t server_n_max = std::max<int32_t>(0, common_speculative_n_max(&params.speculative));
+                const int32_t req_n_max    = data.at("speculative_n_max").get<int32_t>();
+                const int32_t clamped      = std::clamp<int32_t>(req_n_max, 0, server_n_max);
+                task.params.speculative.draft.n_max          = clamped;
+                task.params.speculative.suffix.n_max         = std::min(task.params.speculative.suffix.n_max, clamped);
+                task.params.speculative.ngram_mod.n_max      = std::min(task.params.speculative.ngram_mod.n_max, clamped);
+                task.params.speculative.ngram_simple.size_m  = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_simple.size_m, clamped);
+                task.params.speculative.ngram_map_k.size_m   = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_map_k.size_m, clamped);
+                task.params.speculative.ngram_map_k4v.size_m = (uint16_t) std::min<int32_t>(task.params.speculative.ngram_map_k4v.size_m, clamped);
+                task.params.speculative.draft_n_max_explicit = true;
+                if (clamped == 0) {
+                    task.params.speculative_enabled = false;
+                }
+            }
 
             task.apply_chat_session(chat_session);
 

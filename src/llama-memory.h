@@ -102,6 +102,13 @@ struct llama_memory_context_i {
     // return false if we are done
     virtual bool next() = 0;
 
+    // rewind to the first ubatch to replay the same split for another layer group
+    // return false if unsupported or incomplete
+    virtual bool rewind() { return false; }
+
+    // mark whether layer-wise prefill replay is active for this batch
+    virtual void set_layerwise(bool /* active */) {}
+
     // apply the memory state for the current ubatch to the memory object
     // return false on failure
     virtual bool apply() = 0;

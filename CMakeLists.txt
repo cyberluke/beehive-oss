@@ -34,7 +34,7 @@ if(NOT BEEHIVE_EDITION STREQUAL "oss")
 endif()
 message(STATUS "Beehive edition: ${BEEHIVE_EDITION}")
 
-set(BEEHIVE_PRODUCT_VERSION   "0.2.0-oss" CACHE STRING "Beehive product version")
+set(BEEHIVE_PRODUCT_VERSION   "0.3.0-oss" CACHE STRING "Beehive product version")
 set(BEEHIVE_UPSTREAM_VERSION  "0.5.2" CACHE STRING "Upstream BeeLlama.cpp engine version")
 set(BEEHIVE_UPSTREAM_REVISION "ac9c54dfeab0a240fb7608478bf2bb9468882c5f" CACHE STRING "Upstream BeeLlama.cpp revision")
 message(STATUS "Beehive product version: ${BEEHIVE_PRODUCT_VERSION}")

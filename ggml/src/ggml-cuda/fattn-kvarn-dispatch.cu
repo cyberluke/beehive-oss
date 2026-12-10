@@ -370,7 +370,13 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
         int k_original_domain,
         int v_original_domain,
         const int32_t * kv_rows,
-        int n_q_stream) {
+        int n_q_stream,
+        const uint8_t * k_host_records,
+        const int32_t * k_tier_meta,
+        int32_t k_tier_n_slots,
+        const uint8_t * v_host_records,
+        const int32_t * v_tier_meta,
+        int32_t v_tier_n_slots) {
     const int out_stream = blockIdx.x;
     if (out_stream >= n_q_stream) {
         return;
@@ -428,6 +434,11 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
         k_desc.eager_records = k_eager_records ? 1 : 0;
         k_desc.read_indirect = k_read_indirect ? 1 : 0;
         k_desc.original_domain = k_original_domain;
+        k_desc.host_records = k_host_records;
+        k_desc.group_to_slot = k_tier_meta ? k_tier_meta + 8 : nullptr;
+        k_desc.tier_meta = k_tier_meta;
+        k_desc.tier_n_slots = k_tier_n_slots;
+        k_desc.tier_n_groups_total = k_groups_per_stream;
 
         ggml_cuda_fattn_kvarn_desc & v_desc = v_descs[(size_t) out_stream * n_kv_heads + h];
         v_desc.records = v_swa ? v_records +
@@ -452,6 +463,11 @@ static __global__ void ggml_cuda_fattn_kvarn_init_descs_kernel(
         v_desc.eager_records = v_eager_records ? 1 : 0;
         v_desc.read_indirect = v_read_indirect ? 1 : 0;
         v_desc.original_domain = v_original_domain;
+        v_desc.host_records = v_host_records;
+        v_desc.group_to_slot = v_tier_meta ? v_tier_meta + 8 : nullptr;
+        v_desc.tier_meta = v_tier_meta;
+        v_desc.tier_n_slots = v_tier_n_slots;
+        v_desc.tier_n_groups_total = v_groups_per_stream;
     }
 }
 
@@ -465,6 +481,10 @@ void ggml_cuda_fattn_kvarn_init_descs(
         int n_q_stream) {
     const int n_out_streams = n_q_stream > 0 ? n_q_stream : plan.n_stream;
     const int32_t * kv_rows_ptr = plan.kv_rows ? (const int32_t *) plan.kv_rows->data : nullptr;
+    const uint8_t * k_host = plan.k.tier_meta ? ggml_cuda_kvarn_get_dev_host_ptr(plan.k.host_records_addr) : nullptr;
+    const uint8_t * v_host = plan.v.tier_meta ? ggml_cuda_kvarn_get_dev_host_ptr(plan.v.host_records_addr) : nullptr;
+    const int32_t * k_meta = plan.k.tier_meta ? (const int32_t *) plan.k.tier_meta->data : nullptr;
+    const int32_t * v_meta = plan.v.tier_meta ? (const int32_t *) plan.v.tier_meta->data : nullptr;
     ggml_cuda_fattn_kvarn_init_descs_kernel<<<n_out_streams, GGML_CUDA_FATTN_KVARN_DESCS_THREADS, 0, stream>>>(
         (const uint8_t *) plan.k.records->data,
         (const half *) plan.k.stage->data,
@@ -506,7 +526,13 @@ void ggml_cuda_fattn_kvarn_init_descs(
         k_original_domain,
         v_original_domain,
         kv_rows_ptr,
-        n_out_streams);
+        n_out_streams,
+        k_host,
+        k_meta,
+        plan.k.n_resident_slots,
+        v_host,
+        v_meta,
+        plan.v.n_resident_slots);
     CUDA_CHECK(cudaGetLastError());
 
 }
@@ -1218,6 +1244,23 @@ bool ggml_cuda_flash_attn_ext_kvarn(
     }
     ggml_cuda_fattn_kvarn_record_entry(entry_path);
 
+    if (plan.k.tier_meta != nullptr) {
+        ggml_cuda_kvarn_tier_admit_read(
+            ctx, plan.k.tier_meta, const_cast<ggml_tensor *>(plan.k.records),
+            plan.k.host_records_addr, plan.kv_rows, plan.k.indices,
+            (int) plan.k.view->ne[2], (int) plan.k.records->ne[1], (int) plan.k.records->ne[0],
+            plan.k.groups_per_stream, plan.k.stage_groups, plan.k.tail_groups,
+            plan.k.swa, plan.k.eager_records, plan.k.read_indirect);
+    }
+    if (plan.v.tier_meta != nullptr) {
+        ggml_cuda_kvarn_tier_admit_read(
+            ctx, plan.v.tier_meta, const_cast<ggml_tensor *>(plan.v.records),
+            plan.v.host_records_addr, plan.kv_rows, plan.v.indices,
+            (int) plan.v.view->ne[2], (int) plan.v.records->ne[1], (int) plan.v.records->ne[0],
+            plan.v.groups_per_stream, plan.v.stage_groups, plan.v.tail_groups,
+            plan.v.swa, plan.v.eager_records, plan.v.read_indirect);
+    }
+
     const char * force_materialize = getenv("GGML_KVARN_TEST_FORCE_MATERIALIZE_FATTN");
     if (entry_path == GGML_CUDA_FATTN_KVARN_ENTRY_COMPACT_TAIL &&
             force_materialize != nullptr && atoi(force_materialize) != 0) {
@@ -1256,7 +1299,8 @@ bool ggml_cuda_flash_attn_ext_kvarn(
 
     const ggml_tensor * Q = dst->src[0];
     const bool prompt_prefill =
-        Q->ne[1] > GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q;
+        Q->ne[1] > GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q ||
+        (plan.kv_rows != nullptr && Q->ne[3] > GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q);
     const bool vector_eligible = capabilities.decode_vector && !prompt_prefill &&
         ggml_cuda_flash_attn_ext_kvarn_vec_supported(plan, dst);
     const bool split_eligible = capabilities.decode_split && !prompt_prefill &&

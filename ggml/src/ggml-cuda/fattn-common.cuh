@@ -97,6 +97,10 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
+    // Note: when kv_rows (dst->src[5]) is used with need_f16_K/need_f16_V, both to_fp16_rows
+    // and flash_attn_ext_f16 index K_f16[row]/V_f16[row] at the unremapped original row indices.
+    // Therefore f16_extra must reserve full K->ne[1] / V->ne[1] (max_row + 1) capacity unless
+    // kv_rows is compact-remapped; never shrink data.K/data.V below ggml_nelements(K/V) here.
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
         data.K   = data.end;
@@ -1927,10 +1931,14 @@ void launch_fattn(
         const size_t ts = ggml_type_size(K->type);
 
         GGML_ASSERT(f16_extra.K != 0);
+        GGML_ASSERT(f16_extra.end >= f16_extra.K + ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16));
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
-            // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
-            const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            // to_fp16_rows writes to unremapped K_f16[row] (requires full K->ne[1] capacity above).
+            // Only use it when kv_rows has fewer entries than K->ne[1]; otherwise convert K once.
+            const to_fp16_rows_cuda_t to_fp16_rows =
+                kv_rows && ggml_nelements(kv_rows) < K->ne[1] &&
+                nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
@@ -1969,9 +1977,12 @@ void launch_fattn(
             const size_t ts = ggml_type_size(V->type);
 
             GGML_ASSERT(f16_extra.V != 0);
+            GGML_ASSERT(f16_extra.end >= f16_extra.V + ggml_nelements(V)*ggml_type_size(GGML_TYPE_F16));
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const to_fp16_rows_cuda_t to_fp16_rows =
+                    kv_rows && ggml_nelements(kv_rows) < V->ne[1] &&
+                    nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],

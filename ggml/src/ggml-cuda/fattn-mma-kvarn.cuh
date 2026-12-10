@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstring>
+
 static constexpr int GGML_CUDA_FATTN_KVARN_DIM = 128;
 static constexpr ggml_type GGML_CUDA_FATTN_KVARN_TYPE = GGML_TYPE_COUNT;
 static constexpr ggml_type GGML_CUDA_FATTN_KVARN_ORIGINAL_TYPE = (ggml_type) (GGML_TYPE_COUNT + 1);
@@ -44,7 +46,33 @@ struct ggml_cuda_fattn_kvarn_desc {
     // Large prefill can reconstruct one side in the original domain in the MMA tile loader.
     // Decode-width paths keep rotated-domain K/V and rotate Q/output in the graph.
     int original_domain;
+    const uint8_t * host_records;
+    const int32_t * group_to_slot;
+    const int32_t * tier_meta;
+    int32_t tier_n_slots;
+    int32_t tier_n_groups_total;
 };
+
+static __device__ __forceinline__ const uint8_t * ggml_cuda_fattn_kvarn_record_ptr(
+        const ggml_cuda_fattn_kvarn_desc & desc,
+        int record_group,
+        int record_head) {
+    if (desc.group_to_slot != nullptr) {
+        if (desc.tier_meta != nullptr && desc.tier_meta[6] != 0) {
+            return nullptr;
+        }
+        const int32_t slot = (record_group >= 0 && record_group < desc.tier_n_groups_total)
+            ? desc.group_to_slot[record_group] : -1;
+        if (slot >= 0 && slot < desc.tier_n_slots) {
+            return desc.records + ((int64_t) slot * desc.n_record_heads + record_head) * desc.record_bytes;
+        }
+        if (desc.host_records != nullptr && record_group >= 0 && record_group < desc.tier_n_groups_total) {
+            return desc.host_records + ((int64_t) record_group * desc.n_record_heads + record_head) * desc.record_bytes;
+        }
+        return nullptr;
+    }
+    return desc.records + ((int64_t) record_group * desc.n_record_heads + record_head) * desc.record_bytes;
+}
 
 static __device__ __forceinline__ int64_t ggml_cuda_fattn_kvarn_read_cell(
         const ggml_cuda_fattn_kvarn_desc & desc,
@@ -138,6 +166,9 @@ struct ggml_cuda_fattn_kvarn_plan_side {
     bool swa          = false;
     bool eager_records = false;
     bool read_indirect = false;
+    const ggml_tensor * tier_meta = nullptr;
+    uint64_t host_records_addr = 0;
+    int n_resident_slots = 0;
 };
 
 struct ggml_cuda_fattn_kvarn_plan {
@@ -262,7 +293,19 @@ static inline bool ggml_cuda_fattn_kvarn_unwrap_view(
     if (total_streams <= 0 || side.records->ne[2] % total_streams != 0) {
         return false;
     }
-    side.groups_per_stream = (int) (side.records->ne[2] / total_streams);
+    side.n_resident_slots = (int) (side.records->ne[2] / total_streams);
+    side.groups_per_stream = side.n_resident_slots;
+    side.tier_meta = cur->src[4];
+    side.host_records_addr = 0;
+    if (side.tier_meta != nullptr && !side.swa && total_streams == 1) {
+        const int total_groups_param = ggml_get_op_params_i32(cur, 14);
+        if (total_groups_param > 0) {
+            side.groups_per_stream = total_groups_param;
+        }
+        std::memcpy(&side.host_records_addr, &cur->op_params[12], sizeof(side.host_records_addr));
+    } else {
+        side.tier_meta = nullptr;
+    }
     if (side.groups_per_stream <= 0) {
         return false;
     }

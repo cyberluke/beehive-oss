@@ -582,4 +582,63 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // layer-wise prefill state (LLAMA_LAYERWISE_PREFILL=<G>)
+    struct layerwise_info {
+        mutable int32_t group   = -1; // -1 = unread, 0 = disabled, >0 = layers per pass
+        bool            ready   = false;
+        bool            has_gpu = false;
+
+        ggml_backend_t     backend = nullptr;
+        ggml_backend_ptr   backend_copy;
+        std::array<ggml_backend_event_ptr, 2> ev_up;
+        std::array<ggml_backend_event_ptr, 2> ev_done;
+        std::array<bool, 2> done_recorded = { false, false };
+
+        ggml_context_ptr       ctx_resid;
+        ggml_backend_buffer_ptr buf_resid;
+        ggml_tensor          * resid = nullptr;
+
+        std::array<ggml_context_ptr, 2>        ctx_slot;
+        std::array<ggml_backend_buffer_ptr, 2> buf_slot;
+        size_t slot_size   = 0;
+        size_t max_tensors = 0;
+
+        int32_t il0  = 0;
+        int32_t il1  = -1;
+        int32_t slot = -1;
+        int32_t i0   = 0;
+
+        std::vector<std::vector<ggml_tensor *>> host_experts;
+        std::array<std::unordered_map<const ggml_tensor *, ggml_tensor *>, 2> weights;
+
+        size_t batch_idx       = 0;
+        size_t batch_d2d_bytes = 0;
+        size_t batch_h2d_bytes = 0;
+    };
+    layerwise_info lw;
+
+    struct lw_decode_window_info {
+        bool   active  = false;
+        bool   emitted = false;
+        size_t tokens  = 0;
+        llama_moe_cache_stats base_stats = {};
+    };
+    lw_decode_window_info lw_decode_window;
+    void emit_lw_decode_window();
+
+    int32_t lw_group_val() const;
+    bool    lw_is_eligible() const;
+    bool    lw_compute_budget(
+            size_t & resid_bytes,
+            size_t & slot_bytes,
+            bool   & has_gpu,
+            ggml_backend_t & out_backend,
+            std::vector<std::vector<ggml_tensor *>> * out_experts = nullptr,
+            size_t * out_max_tensors = nullptr) const;
+    size_t  lw_reserved_vram_bytes() const;
+    bool    lw_init();
+    bool    lw_enabled(uint32_t n_tokens);
+    void    lw_upload(int32_t pass, int32_t n_pass);
+    void    lw_free();
 };

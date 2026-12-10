@@ -3888,13 +3888,20 @@ bool wukong_louver_deserialize_index(const uint8_t * data, size_t size, wukong_l
 // Opt-in Runtime Louver Dispatch for ggml_compute_forward_flash_attn_ext_f16
 // ============================================================================
 
-bool wukong_louver_env_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char * env = std::getenv("BEEHIVE_LOUVER");
-        cached = (env && (env[0] == '1' || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0)) ? 1 : 0;
+// Return 0 = off, 1 = auto (>= 16384 active tokens), 2 = forced (>= 1024 active tokens).
+static int wukong_louver_env_mode() {
+    const char * env = std::getenv("BEEHIVE_LOUVER");
+    if (env == nullptr || *env == '\0' || std::strcmp(env, "auto") == 0) {
+        return 1;
     }
-    return cached != 0;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+        return 0;
+    }
+    return 2;
+}
+
+bool wukong_louver_env_enabled() {
+    return wukong_louver_env_mode() != 0;
 }
 
 struct wl_ops_cached_entry {
@@ -3935,9 +3942,11 @@ static void wl_dequant_k_row_strided(enum ggml_type kt, const uint8_t * row, int
 }
 
 bool wukong_louver_ops_try_attend_f16(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
-    if (!params || !dst || params->use_ref || !wukong_louver_env_enabled()) {
+    const int louver_mode = wukong_louver_env_mode();
+    if (!params || !dst || params->use_ref || louver_mode == 0) {
         return false;
     }
+    const int64_t min_active_kv = (louver_mode == 1) ? 16384 : 1024;
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -3957,7 +3966,7 @@ bool wukong_louver_ops_try_attend_f16(const struct ggml_compute_params * params,
     const int64_t n_kv = k->ne[1];
     const int64_t n_head_q = q->ne[2];
     const int64_t n_head_kv = k->ne[2];
-    if (DK != DV || DK <= 0 || DK > WUKONG_LOUVER_MAX_DIM || n_kv < 1024 || n_head_kv <= 0) {
+    if (DK != DV || DK <= 0 || DK > WUKONG_LOUVER_MAX_DIM || n_kv < min_active_kv || n_head_kv <= 0) {
         return false;
     }
     if (n_head_q % n_head_kv != 0 || n_head_kv != v->ne[2] || n_kv != v->ne[1]) {
@@ -3985,7 +3994,7 @@ bool wukong_louver_ops_try_attend_f16(const struct ggml_compute_params * params,
                 ++n_active;
             }
         }
-        if (n_active < 1024) {
+        if (n_active < min_active_kv) {
             return false;
         }
     }

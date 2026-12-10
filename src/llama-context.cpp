@@ -16,6 +16,10 @@
 #include "llama-kv-tail-request.h"
 #include "llama-kvarn.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -27,11 +31,1051 @@
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <dxgi1_4.h>
+#endif
+
+#if defined(__has_include)
+#  if __has_include(<nvtx3/nvToolsExt.h>)
+#    include <nvtx3/nvToolsExt.h>
+#    define BEEHIVE_HAVE_NVTX3_HEADER 1
+#  endif
+#endif
+
+#if !defined(BEEHIVE_HAVE_NVTX3_HEADER) && !defined(_WIN32)
+#  include <dlfcn.h>
+#endif
+
+namespace {
+
+bool beehive_env_flag(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+bool beehive_nvtx_enabled() {
+    static const bool enabled = beehive_env_flag("BEEHIVE_NVTX");
+    return enabled;
+}
+
+bool beehive_vram_ledger_enabled() {
+    static const bool enabled = beehive_env_flag("BEEHIVE_VRAM_LEDGER");
+    return enabled;
+}
+
+bool beehive_expert_trace_enabled() {
+    static const bool enabled = beehive_env_flag("BEEHIVE_EXPERT_TRACE");
+    return enabled;
+}
+
+#if !defined(BEEHIVE_HAVE_NVTX3_HEADER)
+#  if defined(_WIN32)
+#    define BEE_NVTX_API __stdcall
+#  else
+#    define BEE_NVTX_API
+#  endif
+
+using bee_nvtx_fn_ptr = void (*)(void);
+using bee_nvtx_fn_table = bee_nvtx_fn_ptr **;
+using bee_nvtx_range_push_a_fn = int (BEE_NVTX_API *)(const char *);
+using bee_nvtx_range_pop_fn = int (BEE_NVTX_API *)(void);
+
+struct bee_nvtx_export_callbacks {
+    size_t struct_size;
+    int (BEE_NVTX_API *get_module_fn_table)(uint32_t module, bee_nvtx_fn_table * out_table, unsigned int * out_size);
+};
+
+struct bee_nvtx_export_version {
+    size_t struct_size;
+    uint32_t version;
+    uint32_t reserved0;
+    void (BEE_NVTX_API *set_injection_nvtx_version)(uint32_t version);
+};
+
+bee_nvtx_range_push_a_fn g_bee_nvtx_push_a = nullptr;
+bee_nvtx_range_pop_fn    g_bee_nvtx_pop    = nullptr;
+
+bee_nvtx_fn_ptr * g_bee_nvtx_core_table[17] = {
+    nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr,
+    reinterpret_cast<bee_nvtx_fn_ptr *>(&g_bee_nvtx_push_a), // NVTX_CBID_CORE_RangePushA = 9
+    nullptr,
+    reinterpret_cast<bee_nvtx_fn_ptr *>(&g_bee_nvtx_pop),    // NVTX_CBID_CORE_RangePop   = 11
+    nullptr, nullptr, nullptr, nullptr, nullptr
+};
+
+int BEE_NVTX_API bee_nvtx_get_module_fn_table(uint32_t module, bee_nvtx_fn_table * out_table, unsigned int * out_size) {
+    if (module == 1u) { // NVTX_CB_MODULE_CORE
+        if (out_size) {
+            *out_size = 16u;
+        }
+        if (out_table) {
+            *out_table = g_bee_nvtx_core_table;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void BEE_NVTX_API bee_nvtx_set_version(uint32_t) {}
+
+const void * BEE_NVTX_API bee_nvtx_get_export_table(uint32_t export_table_id) {
+    static const bee_nvtx_export_callbacks kCallbacks = { sizeof(bee_nvtx_export_callbacks), bee_nvtx_get_module_fn_table };
+    static const bee_nvtx_export_version   kVersion   = { sizeof(bee_nvtx_export_version), 3u, 0u, bee_nvtx_set_version };
+    if (export_table_id == 1u) { // NVTX_ETID_CALLBACKS
+        return &kCallbacks;
+    }
+    if (export_table_id == 3u) { // NVTX_ETID_VERSIONINFO
+        return &kVersion;
+    }
+    return nullptr;
+}
+
+void bee_nvtx_init_once() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        using init_fn_t = int (BEE_NVTX_API *)(const void * (BEE_NVTX_API *)(uint32_t));
+#if defined(_WIN32)
+        const wchar_t * var_name = (sizeof(void *) == 4) ? L"NVTX_INJECTION32_PATH" : L"NVTX_INJECTION64_PATH";
+        wchar_t path_buf[4096] = {};
+        const DWORD len = GetEnvironmentVariableW(var_name, path_buf, 4096);
+        if (len > 0 && len < 4096) {
+            HMODULE hmod = LoadLibraryW(path_buf);
+            if (hmod) {
+                auto * init_fn = reinterpret_cast<init_fn_t>(GetProcAddress(hmod, "InitializeInjectionNvtx2"));
+                if (!init_fn || init_fn(bee_nvtx_get_export_table) == 0) {
+                    g_bee_nvtx_push_a = nullptr;
+                    g_bee_nvtx_pop = nullptr;
+                    FreeLibrary(hmod);
+                }
+            }
+        }
+        if (!g_bee_nvtx_push_a) {
+            const wchar_t * fallback_dll = (sizeof(void *) == 4) ? L"nvToolsExt32_1.dll" : L"nvToolsExt64_1.dll";
+            HMODULE hmod = LoadLibraryW(fallback_dll);
+            if (hmod) {
+                g_bee_nvtx_push_a = reinterpret_cast<bee_nvtx_range_push_a_fn>(GetProcAddress(hmod, "nvtxRangePushA"));
+                g_bee_nvtx_pop    = reinterpret_cast<bee_nvtx_range_pop_fn>(GetProcAddress(hmod, "nvtxRangePop"));
+            }
+        }
+#else
+        const char * var_name = (sizeof(void *) == 4) ? "NVTX_INJECTION32_PATH" : "NVTX_INJECTION64_PATH";
+        const char * path = std::getenv(var_name);
+        if (path && path[0]) {
+            void * handle = dlopen(path, RTLD_LAZY);
+            if (handle) {
+                auto * init_fn = reinterpret_cast<init_fn_t>(dlsym(handle, "InitializeInjectionNvtx2"));
+                if (!init_fn || init_fn(bee_nvtx_get_export_table) == 0) {
+                    g_bee_nvtx_push_a = nullptr;
+                    g_bee_nvtx_pop = nullptr;
+                    dlclose(handle);
+                }
+            }
+        }
+#endif
+    });
+}
+#endif // !BEEHIVE_HAVE_NVTX3_HEADER
+
+struct beehive_nvtx_scope {
+    bool active = false;
+    explicit beehive_nvtx_scope(const char * label) {
+        if (label == nullptr || !beehive_nvtx_enabled()) {
+            return;
+        }
+#if defined(BEEHIVE_HAVE_NVTX3_HEADER)
+        nvtxRangePushA(label);
+        active = true;
+#else
+        bee_nvtx_init_once();
+        if (g_bee_nvtx_push_a && g_bee_nvtx_pop) {
+            g_bee_nvtx_push_a(label);
+            active = true;
+        }
+#endif
+    }
+    ~beehive_nvtx_scope() {
+        if (!active) {
+            return;
+        }
+#if defined(BEEHIVE_HAVE_NVTX3_HEADER)
+        nvtxRangePop();
+#else
+        if (g_bee_nvtx_pop) {
+            g_bee_nvtx_pop();
+        }
+#endif
+    }
+    beehive_nvtx_scope(const beehive_nvtx_scope &) = delete;
+    beehive_nvtx_scope & operator=(const beehive_nvtx_scope &) = delete;
+};
+
+struct beehive_expert_trace_counters {
+    size_t  n_calls           = 0;
+    int64_t ids_sync_us       = 0;
+    int64_t h2d_stage_us      = 0;
+    size_t  h2d_bytes         = 0;
+    int64_t moe_cache_copy_us = 0;
+};
+
+struct beehive_lw_trace_counters {
+    size_t  lw_batches          = 0;
+    size_t  lw_passes           = 0;
+    int64_t lw_pass_compute_us  = 0;
+    int64_t lw_upload_d2d_us    = 0;
+    size_t  lw_upload_d2d_bytes = 0;
+    int64_t lw_upload_h2d_us    = 0;
+    size_t  lw_upload_h2d_bytes = 0;
+    int64_t lw_ev_wait_us       = 0;
+    int64_t lw_drain_us         = 0;
+};
+
+struct beehive_expert_trace_state {
+    beehive_expert_trace_counters total;
+    beehive_expert_trace_counters decode_cur;
+    beehive_lw_trace_counters     lw_total;
+    beehive_lw_trace_counters     lw_decode_cur;
+};
+
+std::mutex & beehive_expert_trace_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+std::unordered_map<const llama_context *, beehive_expert_trace_state> & beehive_expert_trace_map() {
+    static std::unordered_map<const llama_context *, beehive_expert_trace_state> map;
+    return map;
+}
+
+void beehive_expert_trace_record(
+        const llama_context * ctx,
+        size_t  n_calls,
+        int64_t ids_sync_us,
+        int64_t h2d_stage_us,
+        size_t  h2d_bytes,
+        int64_t moe_cache_copy_us) {
+    if (!beehive_expert_trace_enabled() || ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(beehive_expert_trace_mutex());
+    auto & st = beehive_expert_trace_map()[ctx];
+    st.total.n_calls           += n_calls;
+    st.total.ids_sync_us       += ids_sync_us;
+    st.total.h2d_stage_us      += h2d_stage_us;
+    st.total.h2d_bytes         += h2d_bytes;
+    st.total.moe_cache_copy_us += moe_cache_copy_us;
+    st.decode_cur.n_calls           += n_calls;
+    st.decode_cur.ids_sync_us       += ids_sync_us;
+    st.decode_cur.h2d_stage_us      += h2d_stage_us;
+    st.decode_cur.h2d_bytes         += h2d_bytes;
+    st.decode_cur.moe_cache_copy_us += moe_cache_copy_us;
+}
+
+void beehive_lw_trace_record(
+        const llama_context * ctx,
+        const beehive_lw_trace_counters & delta) {
+    if (!beehive_expert_trace_enabled() || ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(beehive_expert_trace_mutex());
+    auto & st = beehive_expert_trace_map()[ctx];
+    auto add_into = [&](beehive_lw_trace_counters & dst) {
+        dst.lw_batches          += delta.lw_batches;
+        dst.lw_passes           += delta.lw_passes;
+        dst.lw_pass_compute_us  += delta.lw_pass_compute_us;
+        dst.lw_upload_d2d_us    += delta.lw_upload_d2d_us;
+        dst.lw_upload_d2d_bytes += delta.lw_upload_d2d_bytes;
+        dst.lw_upload_h2d_us    += delta.lw_upload_h2d_us;
+        dst.lw_upload_h2d_bytes += delta.lw_upload_h2d_bytes;
+        dst.lw_ev_wait_us       += delta.lw_ev_wait_us;
+        dst.lw_drain_us         += delta.lw_drain_us;
+    };
+    add_into(st.lw_total);
+    add_into(st.lw_decode_cur);
+}
+
+struct beehive_expert_trace_decode_guard {
+    const llama_context * ctx = nullptr;
+    explicit beehive_expert_trace_decode_guard(const llama_context * c) : ctx(c) {
+        if (!beehive_expert_trace_enabled() || ctx == nullptr) {
+            ctx = nullptr;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(beehive_expert_trace_mutex());
+        auto & st = beehive_expert_trace_map()[ctx];
+        st.decode_cur    = {};
+        st.lw_decode_cur = {};
+    }
+    ~beehive_expert_trace_decode_guard() {
+        if (ctx == nullptr) {
+            return;
+        }
+        beehive_expert_trace_counters d{};
+        beehive_lw_trace_counters     lw_d{};
+        {
+            std::lock_guard<std::mutex> lock(beehive_expert_trace_mutex());
+            auto it = beehive_expert_trace_map().find(ctx);
+            if (it == beehive_expert_trace_map().end()) {
+                return;
+            }
+            d    = it->second.decode_cur;
+            lw_d = it->second.lw_decode_cur;
+            it->second.decode_cur    = {};
+            it->second.lw_decode_cur = {};
+        }
+        if (d.n_calls > 0) {
+            LLAMA_LOG_INFO("[BEEHIVE_EXPERT_TRACE] decode n_calls=%zu ids_sync_us=%" PRId64 " h2d_stage_us=%" PRId64 " h2d_bytes=%zu moe_cache_copy_us=%" PRId64 "\n",
+                    d.n_calls, d.ids_sync_us, d.h2d_stage_us, d.h2d_bytes, d.moe_cache_copy_us);
+        }
+        if (lw_d.lw_batches > 0 || lw_d.lw_passes > 0) {
+            LLAMA_LOG_INFO("[BEEHIVE_LW_TRACE] batch lw_batches=%zu lw_passes=%zu lw_pass_compute_us=%" PRId64 " lw_upload_d2d_us=%" PRId64 " lw_upload_d2d_bytes=%zu lw_upload_h2d_us=%" PRId64 " lw_upload_h2d_bytes=%zu lw_ev_wait_us=%" PRId64 " lw_drain_us=%" PRId64 "\n",
+                    lw_d.lw_batches, lw_d.lw_passes, lw_d.lw_pass_compute_us,
+                    lw_d.lw_upload_d2d_us, lw_d.lw_upload_d2d_bytes,
+                    lw_d.lw_upload_h2d_us, lw_d.lw_upload_h2d_bytes,
+                    lw_d.lw_ev_wait_us, lw_d.lw_drain_us);
+        }
+    }
+    beehive_expert_trace_decode_guard(const beehive_expert_trace_decode_guard &) = delete;
+    beehive_expert_trace_decode_guard & operator=(const beehive_expert_trace_decode_guard &) = delete;
+};
+
+void beehive_expert_trace_flush_dtor(const llama_context * ctx, const llama_model & model) {
+    if (!beehive_expert_trace_enabled() || ctx == nullptr) {
+        return;
+    }
+    beehive_expert_trace_counters tot{};
+    beehive_lw_trace_counters     lw_tot{};
+    {
+        std::lock_guard<std::mutex> lock(beehive_expert_trace_mutex());
+        auto it = beehive_expert_trace_map().find(ctx);
+        if (it != beehive_expert_trace_map().end()) {
+            tot    = it->second.total;
+            lw_tot = it->second.lw_total;
+            beehive_expert_trace_map().erase(it);
+        }
+    }
+    LLAMA_LOG_INFO("[BEEHIVE_EXPERT_TRACE] total arch=%s n_calls=%zu ids_sync_us=%" PRId64 " h2d_stage_us=%" PRId64 " h2d_bytes=%zu moe_cache_copy_us=%" PRId64 "\n",
+            model.arch_name().c_str(), tot.n_calls, tot.ids_sync_us, tot.h2d_stage_us, tot.h2d_bytes, tot.moe_cache_copy_us);
+    if (lw_tot.lw_batches > 0 || lw_tot.lw_passes > 0) {
+        LLAMA_LOG_INFO("[BEEHIVE_LW_TRACE] total arch=%s lw_batches=%zu lw_passes=%zu lw_pass_compute_us=%" PRId64 " lw_upload_d2d_us=%" PRId64 " lw_upload_d2d_bytes=%zu lw_upload_h2d_us=%" PRId64 " lw_upload_h2d_bytes=%zu lw_ev_wait_us=%" PRId64 " lw_drain_us=%" PRId64 "\n",
+                model.arch_name().c_str(), lw_tot.lw_batches, lw_tot.lw_passes, lw_tot.lw_pass_compute_us,
+                lw_tot.lw_upload_d2d_us, lw_tot.lw_upload_d2d_bytes,
+                lw_tot.lw_upload_h2d_us, lw_tot.lw_upload_h2d_bytes,
+                lw_tot.lw_ev_wait_us, lw_tot.lw_drain_us);
+    }
+}
+
+struct ledger_buckets {
+    size_t cuda0     = 0;
+    size_t cuda_host = 0;
+    size_t cpu       = 0;
+    size_t other     = 0;
+
+    void add(ggml_backend_buffer_type_t buft, size_t bytes) {
+        if (bytes == 0) {
+            return;
+        }
+        const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
+        if (bname != nullptr && std::strstr(bname, "CUDA") != nullptr && std::strstr(bname, "_Host") != nullptr) {
+            cuda_host += bytes;
+        } else if (bname != nullptr && std::strcmp(bname, "CUDA0") == 0) {
+            cuda0 += bytes;
+        } else if (bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
+            // multi-GPU CUDA devices grouped into other unless CUDA0
+            other += bytes;
+        } else if (bname != nullptr && (std::strncmp(bname, "CPU", 3) == 0 || ggml_backend_buft_is_host(buft))) {
+            cpu += bytes;
+        } else if (buft != nullptr && ggml_backend_buft_is_host(buft)) {
+            cpu += bytes;
+        } else {
+            other += bytes;
+        }
+    }
+
+    void add_map(const std::map<ggml_backend_buffer_type_t, size_t> & m) {
+        for (const auto & [buft, sz] : m) {
+            add(buft, sz);
+        }
+    }
+};
+
+const char * ledger_ctx_type_name(const llama_cparams & cparams) {
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        return "mtp";
+    }
+    if (cparams.ctx_other != nullptr) {
+        return "draft";
+    }
+    return "target";
+}
+
+void log_vram_ledger(
+        const llama_model & model,
+        const llama_cparams & cparams,
+        const llama_memory_i * memory,
+        const llama_moe_cache * moe_cache,
+        ggml_backend_sched_t sched,
+        const std::vector<ggml_backend_t> & backend_ptrs,
+        const std::vector<ggml_backend_buffer_type_t> & backend_buft,
+        const std::vector<size_t> & backend_buf_exp_size,
+        const std::vector<size_t> & backend_kvarn_workspace_y_size,
+        const std::vector<size_t> & backend_kvarn_workspace_split_k_size,
+        const ggml_backend_buffer_ptr & buf_output,
+        const ggml_backend_buffer_ptr & buf_layer_inp_dev,
+        const ggml_backend_buffer_ptr & buf_h_nextn_dev,
+        const ggml_backend_buffer_ptr & buf_lw_resid,
+        const std::array<ggml_backend_buffer_ptr, 2> & buf_lw_slot,
+        bool lw_ready,
+        uint32_t n_tokens_res) {
+    if (!beehive_vram_ledger_enabled()) {
+        return;
+    }
+
+    ledger_buckets token_embd_output;
+    ledger_buckets trunk_attn_gdn_dense;
+    ledger_buckets trunk_experts_resident;
+    ledger_buckets ple_per_layer_embd;
+    ledger_buckets moe_cache_vmm;
+    ledger_buckets qsa_kv;
+    ledger_buckets mem_idx;
+    ledger_buckets mem_recurrent;
+    ledger_buckets compute_scratch;
+    ledger_buckets lw_resid;
+    ledger_buckets lw_staging;
+
+    struct cuda0_tensor_entry {
+        std::string name;
+        const ggml_tensor * t;
+        size_t bytes;
+    };
+    std::vector<cuda0_tensor_entry> cuda0_tensors;
+    std::unordered_set<const ggml_tensor *> seen_tensors;
+    size_t  expert_tensor_count = 0;
+    int64_t expert_slice_count  = 0;
+
+    for (const auto & [name, t] : model.tensors_by_name) {
+        if (t == nullptr || !seen_tensors.insert(t).second) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+        const size_t bytes = ggml_nbytes(t);
+        const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
+        if (bname != nullptr && std::strcmp(bname, "CUDA0") == 0) {
+            cuda0_tensors.push_back({ name, t, bytes });
+        }
+
+        if (name.find("per_layer_token_embd") != std::string::npos ||
+            name.find("per_layer_model_proj") != std::string::npos) {
+            ple_per_layer_embd.add(buft, bytes);
+        } else if (name.find("_exps") != std::string::npos) {
+            trunk_experts_resident.add(buft, bytes);
+            ++expert_tensor_count;
+            if (t->ne[2] > 1) {
+                expert_slice_count += t->ne[2];
+            } else {
+                ++expert_slice_count;
+            }
+        } else if (name.rfind("token_embd", 0) == 0 ||
+                   name.rfind("output", 0) == 0 ||
+                   name.rfind("rope_freqs", 0) == 0) {
+            token_embd_output.add(buft, bytes);
+        } else {
+            trunk_attn_gdn_dense.add(buft, bytes);
+        }
+    }
+
+    if (moe_cache != nullptr) {
+        moe_cache_vmm.add_map(moe_cache->memory_breakdown());
+    }
+
+    if (memory != nullptr) {
+        if (const auto * h_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory)) {
+            if (const auto * ma = h_idx->get_mem_attn()) {
+                qsa_kv.add_map(ma->memory_breakdown());
+            }
+            if (const auto * mr = h_idx->get_mem_recr()) {
+                mem_recurrent.add_map(mr->memory_breakdown());
+            }
+            // total hybrid_idx minus attn and recurrent = mem_idx + raw_bufs
+            std::map<ggml_backend_buffer_type_t, size_t> idx_rem = h_idx->memory_breakdown();
+            if (const auto * ma = h_idx->get_mem_attn()) {
+                for (const auto & [buft, sz] : ma->memory_breakdown()) {
+                    idx_rem[buft] = idx_rem[buft] >= sz ? idx_rem[buft] - sz : 0;
+                }
+            }
+            if (const auto * mr = h_idx->get_mem_recr()) {
+                for (const auto & [buft, sz] : mr->memory_breakdown()) {
+                    idx_rem[buft] = idx_rem[buft] >= sz ? idx_rem[buft] - sz : 0;
+                }
+            }
+            mem_idx.add_map(idx_rem);
+        } else if (const auto * h_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory)) {
+            if (const auto * ma = h_iswa->get_mem_attn()) {
+                qsa_kv.add_map(ma->memory_breakdown());
+            }
+            if (const auto * mr = h_iswa->get_mem_recr()) {
+                mem_recurrent.add_map(mr->memory_breakdown());
+            }
+        } else if (const auto * h = dynamic_cast<const llama_memory_hybrid *>(memory)) {
+            if (const auto * ma = h->get_mem_attn()) {
+                qsa_kv.add_map(ma->memory_breakdown());
+            }
+            if (const auto * mr = h->get_mem_recr()) {
+                mem_recurrent.add_map(mr->memory_breakdown());
+            }
+        } else if (const auto * rec = dynamic_cast<const llama_memory_recurrent *>(memory)) {
+            mem_recurrent.add_map(rec->memory_breakdown());
+        } else {
+            qsa_kv.add_map(memory->memory_breakdown());
+        }
+    }
+
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        size_t sz = model.no_alloc()
+            ? backend_buf_exp_size[i]
+            : (sched ? ggml_backend_sched_get_buffer_size(sched, backend_ptrs[i]) : backend_buf_exp_size[i]);
+        if (i < backend_kvarn_workspace_y_size.size()) {
+            sz += backend_kvarn_workspace_y_size[i];
+        }
+        if (i < backend_kvarn_workspace_split_k_size.size()) {
+            sz += backend_kvarn_workspace_split_k_size[i];
+        }
+        ggml_backend_buffer_type_t buft = sched
+            ? ggml_backend_sched_get_buffer_type(sched, backend_ptrs[i])
+            : backend_buft[i];
+        compute_scratch.add(buft, sz);
+    }
+    for (const auto * bptr : { &buf_output, &buf_layer_inp_dev, &buf_h_nextn_dev }) {
+        if (*bptr) {
+            compute_scratch.add(ggml_backend_buffer_get_type(bptr->get()), ggml_backend_buffer_get_size(bptr->get()));
+        }
+    }
+    if (lw_ready) {
+        if (buf_lw_resid) {
+            lw_resid.add(ggml_backend_buffer_get_type(buf_lw_resid.get()), ggml_backend_buffer_get_size(buf_lw_resid.get()));
+        }
+        for (const auto & sb : buf_lw_slot) {
+            if (sb) {
+                lw_staging.add(ggml_backend_buffer_get_type(sb.get()), ggml_backend_buffer_get_size(sb.get()));
+            }
+        }
+    }
+
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const bool vmm_active = moe_cache != nullptr && moe_cache->get_elastic_stats().vmm_active;
+    LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] context=%s arch=%s n_ctx=%u n_ubatch=%u n_tokens_res=%u moe_cache_vmm=%d\n",
+            ledger_ctx_type_name(cparams), model.arch_name().c_str(),
+            cparams.n_ctx, cparams.n_ubatch, n_tokens_res, vmm_active ? 1 : 0);
+
+    const auto log_row = [&](const char * cat, const ledger_buckets & b) {
+        LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] category=%-23s CUDA0=%9.2f MiB  CUDA_Host=%9.2f MiB  CPU=%9.2f MiB  other=%8.2f MiB\n",
+                cat, b.cuda0 / kMiB, b.cuda_host / kMiB, b.cpu / kMiB, b.other / kMiB);
+    };
+
+    log_row("token_embd/output",      token_embd_output);
+    log_row("trunk_attn_gdn_dense",   trunk_attn_gdn_dense);
+    log_row("trunk_experts_resident", trunk_experts_resident);
+    log_row("moe_cache_vmm",          moe_cache_vmm);
+    log_row("ple_per_layer_embd",     ple_per_layer_embd);
+    log_row("qsa_kv",                 qsa_kv);
+    log_row("mem_idx",                mem_idx);
+    log_row("mem_recurrent",          mem_recurrent);
+    log_row("compute_scratch",        compute_scratch);
+    if (lw_ready) {
+        log_row("lw_resid",           lw_resid);
+        log_row("lw_staging",         lw_staging);
+    }
+
+    ledger_buckets total;
+    for (const auto * b : { &token_embd_output, &trunk_attn_gdn_dense, &trunk_experts_resident,
+                            &moe_cache_vmm, &ple_per_layer_embd, &qsa_kv, &mem_idx, &mem_recurrent, &compute_scratch,
+                            &lw_resid, &lw_staging }) {
+        total.cuda0     += b->cuda0;
+        total.cuda_host += b->cuda_host;
+        total.cpu       += b->cpu;
+        total.other     += b->other;
+    }
+    log_row("TOTAL", total);
+
+    const size_t exp_total_bytes = trunk_experts_resident.cuda0 + trunk_experts_resident.cuda_host +
+                                   trunk_experts_resident.cpu + trunk_experts_resident.other;
+    LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] experts: tensors=%zu slices=%" PRId64 " total=%.2f MiB (CUDA0=%.2f MiB, CUDA_Host=%.2f MiB, CPU=%.2f MiB)\n",
+            expert_tensor_count, expert_slice_count, exp_total_bytes / kMiB,
+            trunk_experts_resident.cuda0 / kMiB, trunk_experts_resident.cuda_host / kMiB, trunk_experts_resident.cpu / kMiB);
+
+    for (ggml_backend_t b : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            size_t dev_free = 0, dev_total = 0;
+            ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+            LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] device=%s free=%.2f MiB total=%.2f MiB\n",
+                    ggml_backend_dev_name(dev), dev_free / kMiB, dev_total / kMiB);
+        }
+    }
+
+    std::sort(cuda0_tensors.begin(), cuda0_tensors.end(), [](const cuda0_tensor_entry & a, const cuda0_tensor_entry & b) {
+        return a.bytes > b.bytes;
+    });
+    const size_t top_n = std::min<size_t>(10, cuda0_tensors.size());
+    for (size_t i = 0; i < top_n; ++i) {
+        const auto & e = cuda0_tensors[i];
+        LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] top_cuda0[%zu]: name=%s type=%s shape=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] size_mib=%.2f\n",
+                i, e.name.c_str(), ggml_type_name(e.t->type),
+                e.t->ne[0], e.t->ne[1], e.t->ne[2], e.t->ne[3], e.bytes / kMiB);
+    }
+}
+
+struct beehive_dxgi_ctx_state {
+    bool prefill_peak_logged = false;
+    bool decode_logged       = false;
+    bool draft_logged        = false;
+    bool last_was_prefill    = false;
+};
+
+std::mutex & beehive_dxgi_state_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+std::unordered_map<const llama_context *, beehive_dxgi_ctx_state> & beehive_dxgi_state_map() {
+    static std::unordered_map<const llama_context *, beehive_dxgi_ctx_state> map;
+    return map;
+}
+
+void beehive_dxgi_ctx_erase(const llama_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(beehive_dxgi_state_mutex());
+    beehive_dxgi_state_map().erase(ctx);
+}
+
+#if defined(_WIN32)
+void beehive_log_dxgi_vram(
+        const char * phase,
+        const std::vector<ggml_backend_t> & backend_ptrs) {
+    if (!beehive_vram_ledger_enabled() || phase == nullptr) {
+        return;
+    }
+
+    bool has_gpu = false;
+    std::string gpu_desc;
+    for (ggml_backend_t b : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (!dev) {
+            continue;
+        }
+        const auto dt = ggml_backend_dev_type(dev);
+        if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            has_gpu = true;
+            if (dt == GGML_BACKEND_DEVICE_TYPE_GPU && gpu_desc.empty()) {
+                ggml_backend_dev_props props{};
+                ggml_backend_dev_get_props(dev, &props);
+                if (props.description != nullptr) {
+                    gpu_desc = props.description;
+                }
+            }
+        }
+    }
+    if (!has_gpu) {
+        return;
+    }
+
+    using create_dxgi_factory1_fn = HRESULT (WINAPI *)(REFIID, void **);
+    static HMODULE s_dxgi_mod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (s_dxgi_mod == nullptr) {
+        return;
+    }
+    static auto s_create_factory1 = reinterpret_cast<create_dxgi_factory1_fn>(
+            GetProcAddress(s_dxgi_mod, "CreateDXGIFactory1"));
+    if (s_create_factory1 == nullptr) {
+        return;
+    }
+
+    static const GUID kIID_IDXGIFactory1 =
+        { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    static const GUID kIID_IDXGIAdapter3 =
+        { 0x645967a4, 0x1392, 0x4310, { 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd } };
+
+    IDXGIFactory1 * factory = nullptr;
+    if (FAILED(s_create_factory1(kIID_IDXGIFactory1, reinterpret_cast<void **>(&factory))) || factory == nullptr) {
+        return;
+    }
+
+    IDXGIAdapter3 * best_adapter = nullptr;
+    int             best_score   = -1;
+    SIZE_T          best_vram    = 0;
+
+    for (UINT idx = 0; ; ++idx) {
+        IDXGIAdapter1 * adapter1 = nullptr;
+        if (factory->EnumAdapters1(idx, &adapter1) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (adapter1 == nullptr) {
+            continue;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter1->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            IDXGIAdapter3 * adapter3 = nullptr;
+            if (SUCCEEDED(adapter1->QueryInterface(kIID_IDXGIAdapter3, reinterpret_cast<void **>(&adapter3))) && adapter3 != nullptr) {
+                int score = 0;
+                if (desc.VendorId == 0x10DEu) {
+                    score += 10;
+                }
+                if (!gpu_desc.empty()) {
+                    char desc_utf8[256] = {};
+                    const int n = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, desc_utf8, sizeof(desc_utf8), nullptr, nullptr);
+                    if (n > 0 && (gpu_desc.find(desc_utf8) != std::string::npos ||
+                                  std::string(desc_utf8).find(gpu_desc) != std::string::npos)) {
+                        score += 100;
+                    }
+                }
+                if (score > best_score || (score == best_score && desc.DedicatedVideoMemory > best_vram)) {
+                    if (best_adapter != nullptr) {
+                        best_adapter->Release();
+                    }
+                    best_adapter = adapter3;
+                    best_score   = score;
+                    best_vram    = desc.DedicatedVideoMemory;
+                } else {
+                    adapter3->Release();
+                }
+            }
+        }
+        adapter1->Release();
+    }
+
+    if (best_adapter != nullptr) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info{};
+        const HRESULT hr_local    = best_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info);
+        const HRESULT hr_nonlocal = best_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal_info);
+        if (SUCCEEDED(hr_local) && SUCCEEDED(hr_nonlocal)) {
+            constexpr double kMiB = 1024.0 * 1024.0;
+            LLAMA_LOG_INFO("[BEEHIVE_DXGI] phase=%s local_budget_mib=%.2f local_usage_mib=%.2f local_avail_res_mib=%.2f nonlocal_budget_mib=%.2f nonlocal_usage_mib=%.2f\n",
+                    phase,
+                    local_info.Budget / kMiB,
+                    local_info.CurrentUsage / kMiB,
+                    local_info.AvailableForReservation / kMiB,
+                    nonlocal_info.Budget / kMiB,
+                    nonlocal_info.CurrentUsage / kMiB);
+        }
+        best_adapter->Release();
+    }
+    factory->Release();
+}
+#else
+void beehive_log_dxgi_vram(const char *, const std::vector<ggml_backend_t> &) {}
+#endif
+
+enum scratch_audit_bucket {
+    SCRATCH_BUCKET_SCORE = 0,
+    SCRATCH_BUCKET_TOP_K,
+    SCRATCH_BUCKET_QSA,
+    SCRATCH_BUCKET_PLE,
+    SCRATCH_BUCKET_LOGITS,
+    SCRATCH_BUCKET_ATTN,
+    SCRATCH_BUCKET_FFN,
+    SCRATCH_BUCKET_LW,
+    SCRATCH_BUCKET_OTHER,
+    SCRATCH_BUCKET_COUNT
+};
+
+const char * scratch_audit_bucket_name(scratch_audit_bucket b) {
+    switch (b) {
+        case SCRATCH_BUCKET_SCORE:  return "score";
+        case SCRATCH_BUCKET_TOP_K:  return "top_k";
+        case SCRATCH_BUCKET_QSA:    return "qsa";
+        case SCRATCH_BUCKET_PLE:    return "ple";
+        case SCRATCH_BUCKET_LOGITS: return "logits";
+        case SCRATCH_BUCKET_ATTN:   return "attn";
+        case SCRATCH_BUCKET_FFN:    return "ffn";
+        case SCRATCH_BUCKET_LW:     return "lw";
+        case SCRATCH_BUCKET_OTHER:  return "other";
+        case SCRATCH_BUCKET_COUNT:  return "other";
+    }
+    return "other";
+}
+
+scratch_audit_bucket classify_scratch_tensor(const ggml_tensor * t) {
+    const char * name = t ? t->name : "";
+    auto has = [name](const char * needle) {
+        return std::strstr(name, needle) != nullptr;
+    };
+    if (t->op == GGML_OP_TOP_K || t->op == GGML_OP_TOP_K_MASK || has("top_k") || has("topk")) {
+        return SCRATCH_BUCKET_TOP_K;
+    }
+    if (t->op == GGML_OP_LIGHTNING_INDEXER || has("score")) {
+        return SCRATCH_BUCKET_SCORE;
+    }
+    if (has("qsa") || has("indexer") || has("kpool") || has("kv_rows")) {
+        return SCRATCH_BUCKET_QSA;
+    }
+    if (has("ple") || has("per_layer")) {
+        return SCRATCH_BUCKET_PLE;
+    }
+    if (has("logits") || has("result_output") || has("result_norm")) {
+        return SCRATCH_BUCKET_LOGITS;
+    }
+    if (has("lw_")) {
+        return SCRATCH_BUCKET_LW;
+    }
+    if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_GATED_DELTA_NET ||
+            has("attn") || has("Qcur") || has("Kcur") || has("Vcur") ||
+            has("wqkv") || has("kqv") || has("gdn") || has("ssm")) {
+        return SCRATCH_BUCKET_ATTN;
+    }
+    if (t->op == GGML_OP_MUL_MAT_ID || has("ffn") || has("moe") || has("hc_") || has("norm") || has("l_last")) {
+        return SCRATCH_BUCKET_FFN;
+    }
+    return SCRATCH_BUCKET_OTHER;
+}
+
+void beehive_audit_scratch(
+        ggml_backend_sched_t sched,
+        ggml_cgraph * gf_pp,
+        const std::vector<ggml_backend_t> & backend_ptrs,
+        const std::vector<ggml_backend_buffer_type_t> & backend_buft,
+        const std::vector<size_t> & pp_sizes,
+        const std::vector<size_t> & tg_sizes,
+        const std::vector<size_t> & alloc_sizes,
+        uint32_t n_tokens_pp,
+        uint32_t n_seqs,
+        bool no_alloc) {
+    if (!beehive_vram_ledger_enabled()) {
+        return;
+    }
+
+    constexpr double kMiB = 1024.0 * 1024.0;
+    if (!pp_sizes.empty() || !tg_sizes.empty() || !alloc_sizes.empty()) {
+        ledger_buckets pp_b, tg_b, res_b;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            ggml_backend_buffer_type_t buft = sched ? ggml_backend_sched_get_buffer_type(sched, backend_ptrs[i]) : backend_buft[i];
+            if (i < pp_sizes.size()) {
+                pp_b.add(buft, pp_sizes[i]);
+            }
+            if (i < tg_sizes.size()) {
+                tg_b.add(buft, tg_sizes[i]);
+            }
+            if (i < alloc_sizes.size()) {
+                res_b.add(buft, alloc_sizes[i]);
+            }
+        }
+
+        LLAMA_LOG_INFO("[BEEHIVE_SCRATCH_AUDIT] sched_sizes n_tokens_pp=%u n_seqs=%u pp_CUDA0=%.2f MiB pp_CUDA_Host=%.2f MiB | tg_CUDA0=%.2f MiB tg_CUDA_Host=%.2f MiB | reserved_CUDA0=%.2f MiB reserved_CUDA_Host=%.2f MiB\n",
+                n_tokens_pp, n_seqs,
+                pp_b.cuda0 / kMiB, pp_b.cuda_host / kMiB,
+                tg_b.cuda0 / kMiB, tg_b.cuda_host / kMiB,
+                res_b.cuda0 / kMiB, res_b.cuda_host / kMiB);
+    }
+
+    if (no_alloc || sched == nullptr || gf_pp == nullptr) {
+        return;
+    }
+
+    struct scratch_tensor_entry {
+        const ggml_tensor * t;
+        ggml_backend_buffer_t buf;
+        const char * buft_name;
+        scratch_audit_bucket bucket;
+        size_t alloc_bytes;
+        uintptr_t addr_start;
+        uintptr_t addr_end;
+        bool is_cuda0;
+        bool is_cuda_host;
+    };
+
+    struct buf_range_key {
+        ggml_backend_buffer_t buf;
+        uintptr_t start;
+        uintptr_t end;
+        bool operator<(const buf_range_key & o) const {
+            if (buf != o.buf) {
+                return buf < o.buf;
+            }
+            if (start != o.start) {
+                return start < o.start;
+            }
+            return end < o.end;
+        }
+    };
+
+    struct buf_start_key {
+        ggml_backend_buffer_t buf;
+        uintptr_t start;
+        bool operator<(const buf_start_key & o) const {
+            if (buf != o.buf) {
+                return buf < o.buf;
+            }
+            return start < o.start;
+        }
+    };
+
+    std::vector<scratch_tensor_entry> entries;
+    std::unordered_set<const ggml_tensor *> seen;
+    std::map<buf_start_key, size_t> addr_shares;
+
+    auto collect_tensor = [&](const ggml_tensor * t) {
+        if (t == nullptr || !seen.insert(t).second) {
+            return;
+        }
+        if (t->view_src != nullptr || t->buffer == nullptr || t->data == nullptr) {
+            return;
+        }
+        if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        const char * bname = buft ? ggml_backend_buft_name(buft) : "unknown";
+        const size_t alloc_bytes = buft ? ggml_backend_buft_get_alloc_size(buft, t) : ggml_nbytes(t);
+        const uintptr_t addr_start = reinterpret_cast<uintptr_t>(t->data);
+        const uintptr_t addr_end   = addr_start + alloc_bytes;
+        const bool is_cuda_host = bname != nullptr && std::strstr(bname, "CUDA") != nullptr && std::strstr(bname, "_Host") != nullptr;
+        const bool is_cuda0     = !is_cuda_host && bname != nullptr && std::strcmp(bname, "CUDA0") == 0;
+
+        entries.push_back({
+            t,
+            t->buffer,
+            bname ? bname : "unknown",
+            classify_scratch_tensor(t),
+            alloc_bytes,
+            addr_start,
+            addr_end,
+            is_cuda0,
+            is_cuda_host,
+        });
+        addr_shares[{ t->buffer, addr_start }] += 1;
+    };
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf_pp); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf_pp, i);
+        collect_tensor(node);
+        if (node != nullptr) {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (node->src[j] == nullptr) {
+                    break;
+                }
+                collect_tensor(node->src[j]);
+            }
+            if (node->view_src != nullptr) {
+                collect_tensor(node->view_src);
+            }
+        }
+    }
+
+    auto compute_union_bytes = [](std::map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> & by_buf) -> size_t {
+        size_t total = 0;
+        for (auto & [buf, segs] : by_buf) {
+            if (segs.empty()) {
+                continue;
+            }
+            std::sort(segs.begin(), segs.end());
+            uintptr_t cur_s = segs[0].first;
+            uintptr_t cur_e = segs[0].second;
+            for (size_t k = 1; k < segs.size(); ++k) {
+                if (segs[k].first <= cur_e) {
+                    cur_e = std::max(cur_e, segs[k].second);
+                } else {
+                    total += (size_t)(cur_e - cur_s);
+                    cur_s = segs[k].first;
+                    cur_e = segs[k].second;
+                }
+            }
+            total += (size_t)(cur_e - cur_s);
+        }
+        return total;
+    };
+
+    struct bucket_stats {
+        size_t count = 0;
+        size_t sum_bytes = 0;
+        size_t cuda0_sum = 0;
+        size_t cuda_host_sum = 0;
+        std::set<buf_range_key> unique_ranges;
+        std::map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> intervals_all;
+        std::map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> intervals_cuda0;
+    };
+
+    std::array<bucket_stats, SCRATCH_BUCKET_COUNT> bstats;
+    bucket_stats tot;
+    for (const auto & e : entries) {
+        auto add_to = [&](bucket_stats & st) {
+            st.count += 1;
+            st.sum_bytes += e.alloc_bytes;
+            if (e.is_cuda0) {
+                st.cuda0_sum += e.alloc_bytes;
+                st.intervals_cuda0[e.buf].push_back({ e.addr_start, e.addr_end });
+            } else if (e.is_cuda_host) {
+                st.cuda_host_sum += e.alloc_bytes;
+            }
+            st.unique_ranges.insert({ e.buf, e.addr_start, e.addr_end });
+            st.intervals_all[e.buf].push_back({ e.addr_start, e.addr_end });
+        };
+        add_to(bstats[e.bucket]);
+        add_to(tot);
+    }
+
+    for (int bi = 0; bi < SCRATCH_BUCKET_COUNT; ++bi) {
+        auto & st = bstats[bi];
+        if (bi == SCRATCH_BUCKET_OTHER && st.count == 0) {
+            continue;
+        }
+        const size_t unique_n = st.unique_ranges.size();
+        const size_t reuse_n  = st.count > unique_n ? st.count - unique_n : 0;
+        const size_t u_all    = compute_union_bytes(st.intervals_all);
+        const size_t u_cuda0  = compute_union_bytes(st.intervals_cuda0);
+        LLAMA_LOG_INFO("[BEEHIVE_SCRATCH_AUDIT] bucket=%-7s count=%4zu unique_tbuf=%4zu reuse=%4zu sum_mib=%8.2f union_mib=%8.2f (CUDA0_sum=%8.2f CUDA0_union=%8.2f CUDA_Host_sum=%7.2f)\n",
+                scratch_audit_bucket_name((scratch_audit_bucket) bi),
+                st.count, unique_n, reuse_n,
+                st.sum_bytes / kMiB, u_all / kMiB,
+                st.cuda0_sum / kMiB, u_cuda0 / kMiB, st.cuda_host_sum / kMiB);
+    }
+
+    {
+        const size_t unique_n = tot.unique_ranges.size();
+        const size_t reuse_n  = tot.count > unique_n ? tot.count - unique_n : 0;
+        const size_t u_all    = compute_union_bytes(tot.intervals_all);
+        const size_t u_cuda0  = compute_union_bytes(tot.intervals_cuda0);
+        LLAMA_LOG_INFO("[BEEHIVE_SCRATCH_AUDIT] total_pp tensors=%zu unique_tbuf=%zu reuse=%zu sum_mib=%.2f union_mib=%.2f (CUDA0_sum=%.2f CUDA0_union=%.2f)\n",
+                tot.count, unique_n, reuse_n, tot.sum_bytes / kMiB, u_all / kMiB,
+                tot.cuda0_sum / kMiB, u_cuda0 / kMiB);
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const scratch_tensor_entry & a, const scratch_tensor_entry & b) {
+        return a.alloc_bytes > b.alloc_bytes;
+    });
+    const size_t top_scratch_n = std::min<size_t>(15, entries.size());
+    for (size_t i = 0; i < top_scratch_n; ++i) {
+        const auto & e = entries[i];
+        const size_t shares = addr_shares[{ e.buf, e.addr_start }];
+        LLAMA_LOG_INFO("[BEEHIVE_SCRATCH_AUDIT] top_scratch[%2zu]: name=%-26s op=%-18s bucket=%-6s buft=%-9s shape=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] size_mib=%7.2f t_buf=%p[0x%" PRIxPTR "..0x%" PRIxPTR ") addr_shares=%zu\n",
+                i, e.t->name, ggml_op_name(e.t->op),
+                scratch_audit_bucket_name(e.bucket), e.buft_name,
+                e.t->ne[0], e.t->ne[1], e.t->ne[2], e.t->ne[3],
+                e.alloc_bytes / kMiB, (const void *) e.buf, e.addr_start, e.addr_end, shares);
+    }
+}
+
+} // namespace
 
 struct llama_kv_tail_config {
     struct group {
@@ -1006,6 +2050,11 @@ llama_context::llama_context(
                 force_disable_tier ? 0u : cparams.kv_resident, force_disable_tier);
         memory.reset(model.create_memory(params_mem, cparams));
         if (memory) {
+            if (lw_group_val() > 0) {
+                if (auto * h_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                    h_idx->ensure_raw_ring_for_batch(cparams.n_batch);
+                }
+            }
             const ggml_type actual_tail_type = memory->get_kv_tail_type();
             if ((cparams.kv_tail_tokens > 0 || cparams.kv_tail_tokens_swa > 0) &&
                     actual_tail_type == GGML_TYPE_COUNT) {
@@ -1143,7 +2192,13 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    if (beehive_expert_trace_enabled() && moe_cache && lw_decode_window.active && !lw_decode_window.emitted && lw_decode_window.tokens > 0) {
+        emit_lw_decode_window();
+    }
+    beehive_expert_trace_flush_dtor(this, model);
+    beehive_dxgi_ctx_erase(this);
     copy_experts.release();
+    lw_free();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1362,9 +2417,21 @@ void llama_context::sched_reserve() {
         ? std::min({ n_tokens, cparams.n_outputs_max, std::max<uint32_t>(n_seqs, 64u) })
         : std::min(n_tokens, cparams.n_outputs_max);
 
+    const bool do_scratch_audit = beehive_vram_ledger_enabled();
+    std::vector<size_t> audit_pp_sizes;
+    std::vector<size_t> audit_tg_sizes;
+    ggml_cgraph * audit_gf_pp = nullptr;
+    if (do_scratch_audit) {
+        audit_pp_sizes.assign(backend_ptrs.size(), 0);
+        audit_tg_sizes.assign(backend_ptrs.size(), 0);
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        const uint32_t n_seqs_pp_first = (model.arch == LLM_ARCH_KIMI_LINEAR ||
+                model.arch == LLM_ARCH_MINIMAX_01 ||
+                model.arch == LLM_ARCH_QWEN4EXP) ? 1u : n_seqs;
+        auto * gf = graph_reserve(n_tokens, n_seqs_pp_first, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -1407,6 +2474,16 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        if (do_scratch_audit) {
+            if (model.no_alloc()) {
+                graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), true, audit_tg_sizes.data());
+            } else {
+                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                    audit_tg_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                }
+            }
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1414,12 +2491,17 @@ void llama_context::sched_reserve() {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
+        uint32_t n_seqs_pp_final = n_seqs;
         switch (model.arch) {
             case LLM_ARCH_KIMI_LINEAR:
             case LLM_ARCH_MINIMAX_01:
+            case LLM_ARCH_QWEN4EXP:
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
+                // For Qwen4Exp, `n_seqs == 1` matches live single-stream prefill (implicit pool mask)
+                // and avoids reserving multi-hundred-MiB dense `[n_pool, n_tokens]` masks at 512K/1M.
+                n_seqs_pp_final = 1;
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
@@ -1430,6 +2512,19 @@ void llama_context::sched_reserve() {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
         record_backend_private_workspace(gf);
+        audit_gf_pp = nullptr;
+        if (do_scratch_audit) {
+            if (model.no_alloc()) {
+                graph_reserve(n_tokens, n_seqs_pp_final, n_outputs_pp, mctx.get(), true, audit_pp_sizes.data());
+            } else {
+                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                    audit_pp_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                }
+            }
+            if (cparams.training) {
+                audit_tg_sizes = audit_pp_sizes;
+            }
+        }
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1490,6 +2585,21 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    if (beehive_vram_ledger_enabled()) {
+        log_vram_ledger(
+                model, cparams, memory.get(), moe_cache.get(), sched.get(),
+                backend_ptrs, backend_buft, backend_buf_exp_size,
+                backend_kvarn_workspace_y_size, backend_kvarn_workspace_split_k_size,
+                buf_output, buf_layer_inp_dev, buf_h_nextn_dev,
+                lw.buf_resid, lw.buf_slot, lw.ready, n_tokens);
+        beehive_audit_scratch(
+                sched.get(), audit_gf_pp,
+                backend_ptrs, backend_buft,
+                audit_pp_sizes, audit_tg_sizes, backend_buf_exp_size,
+                n_tokens, n_seqs, model.no_alloc());
+        beehive_log_dxgi_vram("reserve", backend_ptrs);
+    }
 }
 
 namespace {
@@ -1542,11 +2652,12 @@ static size_t query_gpu_effective_free_sum(const std::vector<ggml_backend_t> & b
 size_t llama_context::compute_auto_moe_cache_bytes() const {
     const size_t headroom_bytes = size_t(cparams.vram_headroom_mib) * 1024u * 1024u;
     const size_t prefill_slack  = size_t(256u) * 1024u * 1024u;
+    const size_t lw_reserve     = lw_is_eligible() ? lw_reserved_vram_bytes() : 0;
     const size_t total_free = query_gpu_effective_free_sum(backend_ptrs);
-    if (total_free <= headroom_bytes + prefill_slack) {
+    if (total_free <= headroom_bytes + prefill_slack + lw_reserve) {
         return 0;
     }
-    const size_t avail = total_free - headroom_bytes - prefill_slack;
+    const size_t avail = total_free - headroom_bytes - prefill_slack - lw_reserve;
 
     size_t host_moe_bytes = 0;
     for (const auto & layer : model.layers) {
@@ -1588,6 +2699,8 @@ void llama_context::rebalance_vram_for_phase(bool is_prefill, uint32_t max_ubatc
         return;
     }
 
+    beehive_nvtx_scope nvtx_rebal("rebalance_vram_for_phase");
+
     const size_t headroom_bytes = size_t(cparams.vram_headroom_mib) * 1024u * 1024u;
 
     if (is_prefill) {
@@ -1596,7 +2709,8 @@ void llama_context::rebalance_vram_for_phase(bool is_prefill, uint32_t max_ubatc
             ? (sched_prefill_gpu_bytes - sched_decode_gpu_bytes)
             : 0;
         const size_t prefill_slack = size_t(256u) * 1024u * 1024u;
-        const size_t target_free = headroom_bytes + sched_delta + prefill_slack;
+        const size_t lw_extra = (!lw.ready && lw_is_eligible()) ? lw_reserved_vram_bytes() : 0;
+        const size_t target_free = headroom_bytes + sched_delta + prefill_slack + lw_extra;
         if (total_free < target_free) {
             const size_t freed = moe_cache->shrink_for_prefill(target_free - total_free);
             LLAMA_LOG_INFO("%s: prefill phase shrunk MoE cache by %.2f MiB (free=%.2f MiB < target=%.2f MiB)\n",
@@ -1607,6 +2721,7 @@ void llama_context::rebalance_vram_for_phase(bool is_prefill, uint32_t max_ubatc
             sched_need_reserve = true;
         }
         cur_vram_phase = VRAM_PHASE_PREFILL;
+        beehive_log_dxgi_vram("prefill", backend_ptrs);
         return;
     }
 
@@ -1644,6 +2759,15 @@ void llama_context::rebalance_vram_for_phase(bool is_prefill, uint32_t max_ubatc
         }
     }
     cur_vram_phase = VRAM_PHASE_DECODE;
+    if (beehive_vram_ledger_enabled()) {
+        {
+            std::lock_guard<std::mutex> lock(beehive_dxgi_state_mutex());
+            auto & dxgi_st = beehive_dxgi_state_map()[this];
+            dxgi_st.decode_logged    = true;
+            dxgi_st.last_was_prefill = false;
+        }
+        beehive_log_dxgi_vram("decode", backend_ptrs);
+    }
 }
 
 void llama_context::record_backend_private_workspace(ggml_cgraph * gf) {
@@ -2681,6 +3805,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (beehive_vram_ledger_enabled() && ubatch.n_tokens > 64) {
+            static std::unordered_set<const llama_context *> audited_ctx_graphs;
+            if (audited_ctx_graphs.insert(this).second) {
+                beehive_audit_scratch(
+                        sched.get(), gf,
+                        backend_ptrs, backend_buft,
+                        {}, {}, {},
+                        ubatch.n_tokens, ubatch.n_seqs, model.no_alloc());
+            }
+        }
+
         gf_res_prev_active = res;
     }
 
@@ -2805,6 +3940,21 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     sched_reserve();
+
+    if (beehive_vram_ledger_enabled() && (cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP)) {
+        bool log_draft = false;
+        {
+            std::lock_guard<std::mutex> lock(beehive_dxgi_state_mutex());
+            auto & dxgi_st = beehive_dxgi_state_map()[this];
+            if (!dxgi_st.draft_logged) {
+                dxgi_st.draft_logged = true;
+                log_draft = true;
+            }
+        }
+        if (log_draft) {
+            beehive_log_dxgi_vram("draft", backend_ptrs);
+        }
+    }
 
     n_queued_tokens += n_tokens;
 
@@ -3006,6 +4156,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy) {
+    beehive_expert_trace_decode_guard expert_trace_guard(this);
     greedy_device_logits = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3252,8 +4403,121 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    const bool lw_on = lw_enabled(n_tokens_all);
+    const int32_t n_pass = lw_on ? (int32_t) ((model.hparams.n_layer() + lw.group - 1) / lw.group) : 1;
+    const bool expert_trace = beehive_expert_trace_enabled();
+
+    if (beehive_vram_ledger_enabled() &&
+            (cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || has_embd_row || has_state_row)) {
+        bool log_draft = false;
+        {
+            std::lock_guard<std::mutex> lock(beehive_dxgi_state_mutex());
+            auto & dxgi_st = beehive_dxgi_state_map()[this];
+            if (!dxgi_st.draft_logged) {
+                dxgi_st.draft_logged = true;
+                log_draft = true;
+            }
+        }
+        if (log_draft) {
+            beehive_log_dxgi_vram("draft", backend_ptrs);
+        }
+    }
+
+    llama_pos lw_pos0[LLAMA_MAX_SEQ];
+    llama_pos lw_seq_max_before[LLAMA_MAX_SEQ];
+    if (lw_on) {
+        if (expert_trace) {
+            beehive_lw_trace_counters b_delta{};
+            b_delta.lw_batches = 1;
+            beehive_lw_trace_record(this, b_delta);
+        }
+        lw.batch_d2d_bytes = 0;
+        lw.batch_h2d_bytes = 0;
+        if (moe_cache) {
+            if (expert_trace && lw_decode_window.active && !lw_decode_window.emitted && lw_decode_window.tokens > 0) {
+                emit_lw_decode_window();
+            }
+            moe_cache->lw_prepare(lw.backend_copy.get(), moe_cache->get_lw_policy());
+            const auto lw_prep_st = moe_cache->get_lw_stats();
+            lw.batch_h2d_bytes += lw_prep_st.prepare_h2d_bytes;
+            if (expert_trace && lw_prep_st.prepare_h2d_bytes > 0) {
+                beehive_lw_trace_counters prep_delta{};
+                prep_delta.lw_upload_h2d_bytes = lw_prep_st.prepare_h2d_bytes;
+                beehive_lw_trace_record(this, prep_delta);
+            }
+        }
+        mctx->set_layerwise(true);
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            lw_pos0[s] = std::numeric_limits<llama_pos>::max();
+            lw_seq_max_before[s] = memory->seq_pos_max(s);
+        }
+        lw_upload(0, n_pass);
+        lw_upload(1, n_pass);
+    }
+
+    for (int32_t pass = 0; pass < n_pass; ++pass) {
+    const bool last_pass = (pass == n_pass - 1);
+    if (lw_on) {
+        if (pass > 0) {
+            beehive_nvtx_scope nvtx_drain("lw_kv_drain");
+            const int64_t t_drain_0 = expert_trace ? ggml_time_us() : 0;
+            GGML_ASSERT(mctx->rewind());
+            if (expert_trace) {
+                beehive_lw_trace_counters d_delta{};
+                d_delta.lw_drain_us = ggml_time_us() - t_drain_0;
+                beehive_lw_trace_record(this, d_delta);
+            }
+            n_outputs_prev = 0;
+            n_tokens_prev  = 0;
+        }
+        lw.slot = pass % 2;
+        lw.il0  = pass * lw.group;
+        lw.il1  = last_pass ? -1 : (pass + 1) * lw.group;
+        if (lw.has_gpu && lw.slot_size > 0) {
+            beehive_nvtx_scope nvtx_wait("lw_pass_sync");
+            const int64_t t_wait_0 = expert_trace ? ggml_time_us() : 0;
+            ggml_backend_event_wait(lw.backend, lw.ev_up[lw.slot].get());
+            if (expert_trace) {
+                beehive_lw_trace_counters w_delta{};
+                w_delta.lw_ev_wait_us = ggml_time_us() - t_wait_0;
+                beehive_lw_trace_record(this, w_delta);
+            }
+        }
+    }
+
+    {
+        struct lw_pass_trace_guard {
+            const llama_context * ctx;
+            bool    active;
+            int64_t t0;
+            ~lw_pass_trace_guard() {
+                if (active) {
+                    beehive_lw_trace_counters p_delta{};
+                    p_delta.lw_passes          = 1;
+                    p_delta.lw_pass_compute_us = ggml_time_us() - t0;
+                    beehive_lw_trace_record(ctx, p_delta);
+                }
+            }
+        } lw_pass_guard { this, lw_on && expert_trace, (lw_on && expert_trace) ? ggml_time_us() : 0 };
+        beehive_nvtx_scope nvtx_pass(lw_on ? "lw_pass_compute" : nullptr);
+
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        if (lw_on && pass == 0) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                    const llama_seq_id seq_id = ubatch.seq_id[i][j];
+                    if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+                        if (lw_seq_max_before[seq_id] < 0) {
+                            lw_pos0[seq_id] = 0;
+                        } else {
+                            lw_pos0[seq_id] = std::min(lw_pos0[seq_id], ubatch.pos[i]);
+                        }
+                    }
+                }
+            }
+        }
 
         // count the outputs in this ubatch
         {
@@ -3271,31 +4535,62 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
             n_outputs = n_outputs_new;
         }
 
+        if (lw_on) {
+            lw.i0 = (int32_t) n_tokens_prev;
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
-            // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-            llama_pos pos_min[LLAMA_MAX_SEQ];
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                pos_min[s] = std::numeric_limits<llama_pos>::max();
-            }
-
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
-
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
-            }
-
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
-                    continue;
+            if (lw_on) {
+                lw.il0  = 0;
+                lw.il1  = -1;
+                lw.slot = -1;
+                lw.i0   = 0;
+                if (lw.has_gpu) {
+                    if (lw.backend_copy) {
+                        ggml_backend_synchronize(lw.backend_copy.get());
+                    }
+                    if (lw.backend) {
+                        ggml_backend_synchronize(lw.backend);
+                    }
+                    lw.done_recorded = { false, false };
+                }
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (lw_pos0[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
+                    LLAMA_LOG_WARN("%s: rolling back layer-wise batch for seq_id = %d, pos = [%d, +inf)\n",
+                            __func__, s, lw_pos0[s]);
+                    if (!memory->seq_rm(s, lw_pos0[s], -1)) {
+                        LLAMA_LOG_WARN("%s: failed to roll back memory entries for seq_id = %d, pos = [%d, +inf)\n",
+                                __func__, s, lw_pos0[s]);
+                    }
+                }
+            } else {
+                // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+                llama_pos pos_min[LLAMA_MAX_SEQ];
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    pos_min[s] = std::numeric_limits<llama_pos>::max();
                 }
 
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
 
-                memory->seq_rm(s, pos_min[s], -1);
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
+
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
+
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+
+                    memory->seq_rm(s, pos_min[s], -1);
+                }
             }
 
             switch (status) {
@@ -3306,155 +4601,158 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
             }
         }
 
-        // plot the computation graph in dot format (for debugging purposes)
-        //if (n_past%100 == 0) {
-        //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
-        //}
+        if (last_pass) {
+            // plot the computation graph in dot format (for debugging purposes)
+            //if (n_past%100 == 0) {
+            //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
+            //}
 
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+            auto * t_logits  = res->get_logits();
+            auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+            auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
-        if (t_embd && res->get_embd_pooled()) {
-            t_embd = res->get_embd_pooled();
-        }
+            if (t_embd && res->get_embd_pooled()) {
+                t_embd = res->get_embd_pooled();
+            }
 
-        auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+            auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
+            // extract logits
+            if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+                float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                if (compact_greedy && n_outputs == n_tokens_all && ubatch.n_tokens == n_tokens_all &&
-                        n_outputs_prev == 0 && std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
-                        !has_samplers) {
-                    const auto dev = ggml_backend_get_device(backend_res);
-                    const auto reg = ggml_backend_dev_backend_reg(dev);
-                    using greedy_ids_async = bool (*)(ggml_backend_t, const ggml_tensor *, void *);
-                    const auto compact = reinterpret_cast<greedy_ids_async>(
-                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_greedy_ids_async"));
-                    if (compact && compact(backend_res, t_logits, logits_out)) {
-                        greedy_device_logits = t_logits;
-                        greedy_logits_backend = backend_res;
+                if (n_outputs) {
+                    GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                    GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                    if (compact_greedy && n_outputs == n_tokens_all && ubatch.n_tokens == n_tokens_all &&
+                            n_outputs_prev == 0 && std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
+                            !has_samplers) {
+                        const auto dev = ggml_backend_get_device(backend_res);
+                        const auto reg = ggml_backend_dev_backend_reg(dev);
+                        using greedy_ids_async = bool (*)(ggml_backend_t, const ggml_tensor *, void *);
+                        const auto compact = reinterpret_cast<greedy_ids_async>(
+                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_greedy_ids_async"));
+                        if (compact && compact(backend_res, t_logits, logits_out)) {
+                            greedy_device_logits = t_logits;
+                            greedy_logits_backend = backend_res;
+                        }
+                    }
+                    if (!greedy_device_logits) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                     }
                 }
-                if (!greedy_device_logits) {
-                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            }
+
+            // extract embeddings
+            if (embd.data && t_embd_span) {
+                output_embd_spans(ubatch, t_embd_span);
+            } else if (embd.data && t_embd && n_outputs > 0) {
+                ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+                GGML_ASSERT(backend_embd != nullptr);
+
+                switch (cparams.pooling_type) {
+                    case LLAMA_POOLING_TYPE_NONE:
+                        {
+                            // extract token embeddings
+                            GGML_ASSERT(embd.data != nullptr);
+                            const uint32_t n_embd_out = hparams.n_embd_out();
+                            float * embd_out = embd.data + n_outputs_prev*n_embd_out;
+
+                            if (n_outputs) {
+                                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                                GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            }
+                        } break;
+                    case LLAMA_POOLING_TYPE_MEAN:
+                    case LLAMA_POOLING_TYPE_CLS:
+                    case LLAMA_POOLING_TYPE_LAST:
+                        {
+                            // extract sequence embeddings (cleared before processing each batch)
+                            auto & embd_seq_out = embd_seq;
+
+                            // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
+                            // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
+                            const uint32_t n_embd_out = hparams.n_embd_out();
+
+                            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                                const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                                const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                                embd_seq_out[seq_id].resize(n_embd_out);
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
+                            }
+                        } break;
+                    case LLAMA_POOLING_TYPE_RANK:
+                        {
+                            // extract the rerank score - n_cls_out floats per sequence
+                            auto & embd_seq_out = embd_seq;
+
+                            const uint32_t n_cls_out = hparams.n_cls_out;
+
+                            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                                const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
+                                const int32_t      seq_idx = ubatch.seq_idx[seq_id];
+
+                                embd_seq_out[seq_id].resize(n_cls_out);
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
+                            }
+                        } break;
+                    case LLAMA_POOLING_TYPE_UNSPECIFIED:
+                        {
+                            GGML_ABORT("unknown pooling type");
+                        }
                 }
             }
-        }
 
-        // extract embeddings
-        if (embd.data && t_embd_span) {
-            output_embd_spans(ubatch, t_embd_span);
-        } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
-            GGML_ASSERT(backend_embd != nullptr);
+            // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+            bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
-            switch (cparams.pooling_type) {
-                case LLAMA_POOLING_TYPE_NONE:
-                    {
-                        // extract token embeddings
-                        GGML_ASSERT(embd.data != nullptr);
-                        const uint32_t n_embd_out = hparams.n_embd_out();
-                        float * embd_out = embd.data + n_outputs_prev*n_embd_out;
+            // extract nextn embeddings before
+            // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
+            {
+                const bool masked    = cparams.embeddings_nextn_masked;
+                const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
+                const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
-                        if (n_outputs) {
-                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                            GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_MEAN:
-                case LLAMA_POOLING_TYPE_CLS:
-                case LLAMA_POOLING_TYPE_LAST:
-                    {
-                        // extract sequence embeddings (cleared before processing each batch)
-                        auto & embd_seq_out = embd_seq;
+                // the device buffer replaces the host extraction, see build_h_nextn_dev()
+                if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+                    ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                    GGML_ASSERT(backend_h != nullptr);
 
-                        // use n_embd_out (not n_embd_inp) - the pooled embedding has the model's
-                        // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
-                        const uint32_t n_embd_out = hparams.n_embd_out();
+                    const uint32_t n_embd  = hparams.n_embd_out();
+                    float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_embd_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_RANK:
-                    {
-                        // extract the rerank score - n_cls_out floats per sequence
-                        auto & embd_seq_out = embd_seq;
-
-                        const uint32_t n_cls_out = hparams.n_cls_out;
-
-                        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                            const llama_seq_id seq_id  = ubatch.seq_id_unq[s];
-                            const int32_t      seq_idx = ubatch.seq_idx[seq_id];
-
-                            embd_seq_out[seq_id].resize(n_cls_out);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
-                        }
-                    } break;
-                case LLAMA_POOLING_TYPE_UNSPECIFIED:
-                    {
-                        GGML_ABORT("unknown pooling type");
-                    }
+                    GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    extract_all_idxs = extract_all_idxs || !masked;
+                }
             }
-        }
 
-        // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
-
-        // extract nextn embeddings before
-        // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
-        {
-            const bool masked    = cparams.embeddings_nextn_masked;
-            const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
-            const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
-
-            // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
-                GGML_ASSERT(backend_h != nullptr);
-
-                const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
-
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
-                extract_all_idxs = extract_all_idxs || !masked;
+            if (extract_all_idxs) {
+                GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                const auto & batch_idxs = ubatch.data->batch_idxs;
+                embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
             }
+
+            if (has_samplers) {
+                const auto stride = n_vocab;
+
+                // async copy the sampling data from the backend to the host
+                copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
+
+            n_outputs_prev += n_outputs;
         }
 
-        if (extract_all_idxs) {
-            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
-            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
-            const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
-        }
-
-        if (has_samplers) {
-            const auto stride = n_vocab;
-
-            // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
-        }
-
-        n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
 
         has_next_ubatch = mctx->next();
@@ -3465,6 +4763,43 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
             synchronize();
         }
     } while (has_next_ubatch);
+    } // lw_pass_compute scope
+
+    if (lw_on && lw.has_gpu && lw.slot_size > 0) {
+        ggml_backend_event_record(lw.ev_done[lw.slot].get(), lw.backend);
+        lw.done_recorded[lw.slot] = true;
+        if (!last_pass) {
+            lw_upload(pass + 2, n_pass);
+        }
+    }
+    }
+
+    if (lw_on) {
+        lw.il0  = 0;
+        lw.il1  = -1;
+        lw.slot = -1;
+        lw.i0   = 0;
+        if (moe_cache) {
+            moe_cache->lw_finish(lw.backend_copy.get());
+        }
+        if (expert_trace) {
+            const auto lw_st = moe_cache ? moe_cache->get_lw_stats() : llama_moe_cache_lw_stats{};
+            LLAMA_LOG_INFO("[BEEHIVE_LW_BATCH] batch=%zu tokens=%d passes=%d d2d_mib=%.2f h2d_mib=%.2f admitted=%zu resident_slots=%zu resident_mib=%.2f\n",
+                    lw.batch_idx,
+                    (int) n_tokens_all,
+                    (int) n_pass,
+                    lw.batch_d2d_bytes / (1024.0 * 1024.0),
+                    lw.batch_h2d_bytes / (1024.0 * 1024.0),
+                    lw_st.admitted_count,
+                    lw_st.resident_slots,
+                    lw_st.resident_bytes / (1024.0 * 1024.0));
+            lw_decode_window.active     = true;
+            lw_decode_window.emitted    = false;
+            lw_decode_window.tokens     = 0;
+            lw_decode_window.base_stats = moe_cache ? moe_cache->get_stats() : llama_moe_cache_stats{};
+        }
+        lw.batch_idx++;
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3542,6 +4877,41 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    if (beehive_vram_ledger_enabled()) {
+        const char * dxgi_phase = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(beehive_dxgi_state_mutex());
+            auto & dxgi_st = beehive_dxgi_state_map()[this];
+            if (n_tokens_all > 64u) {
+                dxgi_st.last_was_prefill = true;
+                if (!dxgi_st.prefill_peak_logged) {
+                    dxgi_st.prefill_peak_logged = true;
+                    dxgi_phase = "prefill";
+                }
+            } else {
+                if (!dxgi_st.decode_logged || dxgi_st.last_was_prefill) {
+                    dxgi_st.decode_logged    = true;
+                    dxgi_st.last_was_prefill = false;
+                    dxgi_phase = "decode";
+                }
+            }
+        }
+        if (dxgi_phase != nullptr) {
+            beehive_log_dxgi_vram(dxgi_phase, backend_ptrs);
+        }
+    }
+
+    if (!lw_on && expert_trace && moe_cache && lw_decode_window.active && !lw_decode_window.emitted) {
+        if (n_tokens_all <= 8u) {
+            lw_decode_window.tokens += (size_t) n_tokens_all;
+            if (lw_decode_window.tokens >= 128u) {
+                emit_lw_decode_window();
+            }
+        } else if (lw_decode_window.tokens == 0) {
+            lw_decode_window.base_stats = moe_cache->get_stats();
+        }
+    }
 
     return 0;
 }
@@ -4034,6 +5404,11 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.lw_il0      =*/ lw.il0,
+        /*.lw_il1      =*/ lw.il1,
+        /*.lw_resid    =*/ (lw.il0 != 0 || lw.il1 >= 0) ? lw.resid : nullptr,
+        /*.lw_weights  =*/ (lw.slot >= 0 && !lw.weights[lw.slot].empty()) ? &lw.weights[lw.slot] : nullptr,
+        /*.lw_i0       =*/ lw.i0,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4063,6 +5438,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    beehive_nvtx_scope nvtx_gc("graph_compute");
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -4102,9 +5478,37 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    const bool expert_trace = beehive_expert_trace_enabled();
+    int64_t tr_ids_sync_us       = 0;
+    int64_t tr_h2d_stage_us      = 0;
+    size_t  tr_h2d_bytes         = 0;
+    int64_t tr_moe_cache_copy_us = 0;
+
+    struct expert_trace_call_flush {
+        const llama_context * ctx;
+        bool      enabled;
+        int64_t & ids_sync_us;
+        int64_t & h2d_stage_us;
+        size_t  & h2d_bytes;
+        int64_t & moe_cache_copy_us;
+        ~expert_trace_call_flush() {
+            if (enabled) {
+                beehive_expert_trace_record(ctx, 1, ids_sync_us, h2d_stage_us, h2d_bytes, moe_cache_copy_us);
+            }
+        }
+    } tr_flush { lctx, expert_trace, tr_ids_sync_us, tr_h2d_stage_us, tr_h2d_bytes, tr_moe_cache_copy_us };
+
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
-        return true;
+    if (lctx->moe_cache) {
+        beehive_nvtx_scope nvtx_mc("moe_cache_copy");
+        const int64_t t0 = expert_trace ? ggml_time_us() : 0;
+        const bool handled = lctx->moe_cache->copy(backend, src, dst, graph);
+        if (expert_trace) {
+            tr_moe_cache_copy_us += ggml_time_us() - t0;
+        }
+        if (handled) {
+            return true;
+        }
     }
 
     auto & st = lctx->copy_experts;
@@ -4171,9 +5575,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (size == 0) {
             return;
         }
+        beehive_nvtx_scope nvtx_h2d("h2d_stage_copy");
+        const int64_t t_h2d_0 = expert_trace ? ggml_time_us() : 0;
         if (bstate.host_buft == nullptr ||
                 (src->buffer != nullptr && ggml_backend_buffer_get_type(src->buffer) == bstate.host_buft)) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            if (expert_trace) {
+                tr_h2d_stage_us += ggml_time_us() - t_h2d_0;
+                tr_h2d_bytes    += size;
+            }
             return;
         }
         if (bstate.stage_ptr == nullptr) {
@@ -4186,6 +5596,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         if (bstate.stage_ptr == nullptr) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            if (expert_trace) {
+                tr_h2d_stage_us += ggml_time_us() - t_h2d_0;
+                tr_h2d_bytes    += size;
+            }
             return;
         }
 
@@ -4209,14 +5623,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             pos += chunk;
         }
+        if (expert_trace) {
+            tr_h2d_stage_us += ggml_time_us() - t_h2d_0;
+            tr_h2d_bytes    += size;
+        }
     };
 
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        const size_t ids_bytes = ggml_nbytes(ids);
-        const size_t ids_count = ids_bytes / sizeof(int32_t);
+        beehive_nvtx_scope nvtx_ids("router_sync_ids");
+        const int64_t t_ids_0 = expert_trace ? ggml_time_us() : 0;
+        const size_t row_bytes = (size_t) ids->ne[0] * sizeof(int32_t);
+        const bool   packed_2d =
+            ids->nb[0] == sizeof(int32_t) &&
+            (ids->ne[1] <= 1 || ids->nb[1] >= row_bytes) &&
+            ids->ne[2] == 1 && ids->ne[3] == 1;
+        const size_t active_count = (size_t) ids->ne[0] * (size_t) ids->ne[1];
+        const size_t ids_bytes    = packed_2d ? active_count * sizeof(int32_t) : ggml_nbytes(ids);
+        const size_t ids_count    = ids_bytes / sizeof(int32_t);
         int32_t * ids_ptr = nullptr;
         if (bstate.host_buft != nullptr) {
             if (ids_count > bstate.ids_host_cap) {
@@ -4235,7 +5661,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ids_ptr = st.ids_data.data();
         }
 
-        ggml_backend_tensor_get_async(backend, ids, ids_ptr, 0, ids_bytes);
+        if (packed_2d && ids->ne[1] > 1 && ids->nb[1] > row_bytes) {
+            ggml_backend_tensor_get_2d_async(backend, ids, ids_ptr, 0, row_bytes, (size_t) ids->ne[1], ids->nb[1], row_bytes);
+        } else {
+            ggml_backend_tensor_get_async(backend, ids, ids_ptr, 0, ids_bytes);
+        }
         if (bstate.ids_event) {
             ggml_backend_event_record(bstate.ids_event.get(), backend);
             ggml_backend_event_synchronize(bstate.ids_event.get());
@@ -4244,15 +5674,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = ids_ptr[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+        if (packed_2d) {
+            for (size_t idx = 0; idx < active_count; ++idx) {
+                const int32_t id = ids_ptr[idx];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+            }
+        } else {
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = ids_ptr[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
 
         st.ids = ids;
+        if (expert_trace) {
+            tr_ids_sync_us += ggml_time_us() - t_ids_0;
+        }
     }
 
     // group consecutive experts and copy them together
@@ -4269,7 +5710,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // the experts in the MoE cache are copied from device memory, the others are uploaded via persistent pinned staging
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+            int64_t n = 0;
+            {
+                beehive_nvtx_scope nvtx_ce("moe_cache_copy");
+                const int64_t t_ce_0 = expert_trace ? ggml_time_us() : 0;
+                n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+                if (expert_trace) {
+                    tr_moe_cache_copy_us += ggml_time_us() - t_ce_0;
+                }
+            }
             if (n == 0) {
                 e++;
                 continue;
@@ -5455,6 +6904,16 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend) +
                     backend_kvarn_workspace_y_size[i] +
                     backend_kvarn_workspace_split_k_size[i];
+        }
+    }
+    if (lw.ready) {
+        if (lw.buf_resid) {
+            ret[ggml_backend_buffer_get_type(lw.buf_resid.get())].compute += ggml_backend_buffer_get_size(lw.buf_resid.get());
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (lw.buf_slot[s]) {
+                ret[ggml_backend_buffer_get_type(lw.buf_slot[s].get())].compute += ggml_backend_buffer_get_size(lw.buf_slot[s].get());
+            }
         }
     }
     return ret;
@@ -6761,4 +8220,458 @@ bool llama_context_get_memory_map(const struct llama_context * ctx, struct llama
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int32_t llama_context::lw_group_val() const {
+    if (lw.group < 0) {
+        const char * env = std::getenv("LLAMA_LAYERWISE_PREFILL");
+        const int val = env ? std::atoi(env) : 0;
+        lw.group = val > 0 ? val : 0;
+    }
+    return lw.group;
+}
+
+bool llama_context::lw_is_eligible() const {
+    const int32_t g = lw_group_val();
+    if (g <= 0) {
+        return false;
+    }
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return false;
+    }
+    if (cparams.embeddings || cparams.embeddings_layer_inp_dev || layer_inp_dev != nullptr || cparams.embeddings_nextn_dev) {
+        return false;
+    }
+    if (std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) != cparams.embeddings_layer_inp.end()) {
+        return false;
+    }
+    if (cparams.ctx_other != nullptr || cparams.ctx_state_src != nullptr) {
+        return false;
+    }
+    if (cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
+        return false;
+    }
+    if (cparams.kv_tail_tokens > 0 || cparams.kv_tail_tokens_swa > 0) {
+        return false;
+    }
+    if (!cparams.causal_attn || cparams.training || model.no_alloc()) {
+        return false;
+    }
+    if (model.hparams.n_layer() <= (uint32_t) g) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_context::lw_compute_budget(
+        size_t & resid_bytes,
+        size_t & slot_bytes,
+        bool   & has_gpu,
+        ggml_backend_t & out_backend,
+        std::vector<std::vector<ggml_tensor *>> * out_experts,
+        size_t * out_max_tensors) const {
+    resid_bytes = 0;
+    slot_bytes  = 0;
+    has_gpu     = false;
+    out_backend = nullptr;
+    if (out_max_tensors) {
+        *out_max_tensors = 0;
+    }
+
+    for (const auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev) {
+            const auto dt = ggml_backend_dev_type(dev);
+            if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                out_backend = b.get();
+                has_gpu = true;
+                break;
+            }
+        }
+    }
+    if (!out_backend) {
+        out_backend = backend_cpu;
+        has_gpu = false;
+    }
+    if (!out_backend) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(out_backend);
+    if (!buft) {
+        return false;
+    }
+
+    const size_t align = std::max<size_t>(1, ggml_backend_buft_get_alignment(buft));
+    const uint32_t n_layer = model.hparams.n_layer();
+    const int64_t n_embd_hc = int64_t(model.hparams.n_embd) * std::max<uint32_t>(1u, model.hparams.dsv4_hc_mult);
+    resid_bytes = GGML_PAD(size_t(n_embd_hc) * size_t(cparams.n_batch) * sizeof(float), align);
+
+    if (!has_gpu) {
+        if (out_experts) {
+            out_experts->clear();
+        }
+        return true;
+    }
+
+    std::vector<std::vector<ggml_tensor *>> experts(n_layer);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        for (ggml_tensor * w : { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+            if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            ggml_backend_buffer_type_t w_buft = ggml_backend_buffer_get_type(w->buffer);
+            if (w_buft != nullptr && std::strcmp(ggml_backend_buft_name(w_buft), "CPU_REPACK") == 0) {
+                continue;
+            }
+            experts[il].push_back(w);
+        }
+    }
+
+    const int32_t g = lw_group_val();
+    size_t max_tens = 0;
+    for (uint32_t il0 = 0; il0 < n_layer; il0 += (uint32_t) g) {
+        size_t gbytes = 0;
+        size_t gtens  = 0;
+        const uint32_t il1 = std::min<uint32_t>(il0 + (uint32_t) g, n_layer);
+        for (uint32_t il = il0; il < il1; ++il) {
+            for (const ggml_tensor * w : experts[il]) {
+                gbytes += GGML_PAD(ggml_nbytes(w), align);
+                gtens  += 1;
+            }
+        }
+        slot_bytes = std::max(slot_bytes, gbytes);
+        max_tens   = std::max(max_tens, gtens);
+    }
+    if (slot_bytes > 0) {
+        slot_bytes += align;
+    }
+    if (out_max_tensors) {
+        *out_max_tensors = max_tens;
+    }
+    if (out_experts) {
+        *out_experts = std::move(experts);
+    }
+    return true;
+}
+
+size_t llama_context::lw_reserved_vram_bytes() const {
+    if (lw.ready) {
+        size_t bytes = lw.buf_resid ? ggml_backend_buffer_get_size(lw.buf_resid.get()) : 0;
+        for (int s = 0; s < 2; ++s) {
+            if (lw.buf_slot[s]) {
+                bytes += ggml_backend_buffer_get_size(lw.buf_slot[s].get());
+            }
+        }
+        return bytes;
+    }
+    if (!lw_is_eligible()) {
+        return 0;
+    }
+    size_t resid_bytes = 0;
+    size_t slot_bytes  = 0;
+    bool   has_gpu     = false;
+    ggml_backend_t b   = nullptr;
+    if (!lw_compute_budget(resid_bytes, slot_bytes, has_gpu, b) || !has_gpu) {
+        return 0;
+    }
+    return resid_bytes + 2 * slot_bytes;
+}
+
+void llama_context::lw_free() {
+    if (lw.has_gpu) {
+        if (lw.backend_copy) {
+            ggml_backend_synchronize(lw.backend_copy.get());
+        }
+        if (lw.backend) {
+            ggml_backend_synchronize(lw.backend);
+        }
+    }
+    lw.weights[0].clear();
+    lw.weights[1].clear();
+    lw.host_experts.clear();
+    lw.buf_slot[0].reset();
+    lw.buf_slot[1].reset();
+    lw.ctx_slot[0].reset();
+    lw.ctx_slot[1].reset();
+    lw.ev_done[0].reset();
+    lw.ev_done[1].reset();
+    lw.ev_up[0].reset();
+    lw.ev_up[1].reset();
+    lw.done_recorded = { false, false };
+    lw.buf_resid.reset();
+    lw.ctx_resid.reset();
+    lw.resid = nullptr;
+    lw.backend_copy.reset();
+    lw.backend     = nullptr;
+    lw.slot_size   = 0;
+    lw.max_tensors = 0;
+    lw.il0         = 0;
+    lw.il1         = -1;
+    lw.slot        = -1;
+    lw.i0          = 0;
+    lw.ready       = false;
+    lw.has_gpu     = false;
+}
+
+bool llama_context::lw_init() {
+    if (lw.ready) {
+        return true;
+    }
+    if (!lw_is_eligible()) {
+        return false;
+    }
+
+    beehive_nvtx_scope nvtx_lw_init("lw_init");
+
+    size_t resid_bytes = 0;
+    size_t slot_bytes  = 0;
+    bool   has_gpu     = false;
+    ggml_backend_t b   = nullptr;
+    std::vector<std::vector<ggml_tensor *>> experts;
+    size_t max_tens    = 0;
+    if (!lw_compute_budget(resid_bytes, slot_bytes, has_gpu, b, &experts, &max_tens)) {
+        return false;
+    }
+
+    lw.backend     = b;
+    lw.has_gpu     = has_gpu;
+    lw.slot_size   = slot_bytes;
+    lw.max_tensors = max_tens;
+    lw.host_experts = std::move(experts);
+
+    if (lw.has_gpu && moe_cache && moe_cache->is_elastic()) {
+        const size_t headroom_bytes = size_t(cparams.vram_headroom_mib) * 1024u * 1024u;
+        const size_t needed = resid_bytes + 2 * slot_bytes + headroom_bytes;
+        const size_t total_free = query_gpu_effective_free_sum(backend_ptrs);
+        if (total_free < needed) {
+            const size_t freed = moe_cache->shrink_for_prefill(needed - total_free);
+            LLAMA_LOG_INFO("%s: layer-wise prefill shrunk MoE cache by %.2f MiB (free=%.2f MiB < needed=%.2f MiB)\n",
+                    __func__, freed / (1024.0 * 1024.0), total_free / (1024.0 * 1024.0), needed / (1024.0 * 1024.0));
+        }
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(lw.backend);
+    lw.ctx_resid.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    if (!lw.ctx_resid) {
+        lw_free();
+        lw.group = 0;
+        return false;
+    }
+    const int64_t n_embd_hc = int64_t(model.hparams.n_embd) * std::max<uint32_t>(1u, model.hparams.dsv4_hc_mult);
+    lw.resid = ggml_new_tensor_2d(lw.ctx_resid.get(), GGML_TYPE_F32, n_embd_hc, cparams.n_batch);
+    ggml_set_name(lw.resid, "lw_resid");
+    const size_t resid_alloc_size = ggml_backend_buft_get_alloc_size(buft, lw.resid);
+    lw.buf_resid.reset(ggml_backend_buft_alloc_buffer(buft, resid_alloc_size));
+    if (!lw.buf_resid) {
+        LLAMA_LOG_WARN("%s: failed to allocate layer-wise residual buffer (%.2f MiB), disabling layer-wise prefill\n",
+                __func__, resid_alloc_size / (1024.0 * 1024.0));
+        lw_free();
+        lw.group = 0;
+        return false;
+    }
+    {
+        ggml_tallocr alloc = ggml_tallocr_new(lw.buf_resid.get());
+        ggml_tallocr_alloc(&alloc, lw.resid);
+    }
+
+    if (lw.has_gpu && lw.slot_size > 0) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(lw.backend);
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.events) {
+            LLAMA_LOG_WARN("%s: backend %s lacks event support for double-buffered staging, disabling staging\n",
+                    __func__, ggml_backend_dev_name(dev));
+            lw.slot_size = 0;
+            lw.host_experts.clear();
+        } else {
+            lw.backend_copy.reset(ggml_backend_dev_init(dev, nullptr));
+            if (!lw.backend_copy) {
+                LLAMA_LOG_WARN("%s: failed to init copy stream on %s, disabling layer-wise prefill\n",
+                        __func__, ggml_backend_dev_name(dev));
+                lw_free();
+                lw.group = 0;
+                return false;
+            }
+            for (int s = 0; s < 2; ++s) {
+                lw.ev_up[s].reset(ggml_backend_event_new(dev));
+                lw.ev_done[s].reset(ggml_backend_event_new(dev));
+                lw.ctx_slot[s].reset(ggml_init({ std::max<size_t>(1, lw.max_tensors) * ggml_tensor_overhead(), nullptr, true }));
+                lw.buf_slot[s].reset(ggml_backend_buft_alloc_buffer(buft, lw.slot_size));
+                if (!lw.ev_up[s] || !lw.ev_done[s] || !lw.ctx_slot[s] || !lw.buf_slot[s]) {
+                    LLAMA_LOG_WARN("%s: failed to allocate layer-wise staging slot %d (%.2f MiB), disabling layer-wise prefill\n",
+                            __func__, s, lw.slot_size / (1024.0 * 1024.0));
+                    lw_free();
+                    lw.group = 0;
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (auto * h_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+        h_idx->ensure_raw_ring_for_batch(cparams.n_batch);
+    }
+
+    lw.ready = true;
+    LLAMA_LOG_INFO("%s: layer-wise prefill enabled: group=%d, backend=%s, resid=%.2f MiB, staging=2x%.2f MiB\n",
+            __func__, lw.group, ggml_backend_name(lw.backend),
+            ggml_backend_buffer_get_size(lw.buf_resid.get()) / (1024.0 * 1024.0),
+            lw.slot_size / (1024.0 * 1024.0));
+
+    if (beehive_vram_ledger_enabled()) {
+        const double r_mib = ggml_backend_buffer_get_size(lw.buf_resid.get()) / (1024.0 * 1024.0);
+        const double s_mib = ((lw.buf_slot[0] ? ggml_backend_buffer_get_size(lw.buf_slot[0].get()) : 0) +
+                              (lw.buf_slot[1] ? ggml_backend_buffer_get_size(lw.buf_slot[1].get()) : 0)) / (1024.0 * 1024.0);
+        LLAMA_LOG_INFO("[BEEHIVE_VRAM_LEDGER] lw_resid=%.2f MiB  lw_staging=%.2f MiB  group=%d\n",
+                r_mib, s_mib, lw.group);
+    }
+
+    return true;
+}
+
+bool llama_context::lw_enabled(uint32_t n_tokens) {
+    if (n_tokens <= cparams.n_ubatch) {
+        return false;
+    }
+    if (!memory || !lw_is_eligible()) {
+        return false;
+    }
+    return lw_init();
+}
+
+void llama_context::lw_upload(int32_t pass, int32_t n_pass) {
+    if (pass >= n_pass || !lw.has_gpu || lw.slot_size == 0) {
+        return;
+    }
+
+    beehive_nvtx_scope nvtx_lw_up("lw_upload");
+    const bool expert_trace = beehive_expert_trace_enabled();
+    beehive_lw_trace_counters tr_delta{};
+
+    const int32_t s = pass % 2;
+    const int32_t il0 = pass * lw.group;
+    const int32_t il1 = std::min<int32_t>((pass + 1) * lw.group, (int32_t) model.layers.size());
+    ggml_backend_t bc = lw.backend_copy.get();
+
+    if (lw.done_recorded[s]) {
+        beehive_nvtx_scope nvtx_wait("lw_pass_sync");
+        const int64_t t_wait_0 = expert_trace ? ggml_time_us() : 0;
+        ggml_backend_event_wait(bc, lw.ev_done[s].get());
+        if (expert_trace) {
+            tr_delta.lw_ev_wait_us += ggml_time_us() - t_wait_0;
+        }
+    }
+
+    ggml_reset(lw.ctx_slot[s].get());
+    lw.weights[s].clear();
+    ggml_tallocr alloc = ggml_tallocr_new(lw.buf_slot[s].get());
+
+    for (int32_t il = il0; il < il1; ++il) {
+        for (ggml_tensor * w : lw.host_experts[il]) {
+            ggml_tensor * t = ggml_dup_tensor(lw.ctx_slot[s].get(), w);
+            ggml_set_name(t, w->name);
+            ggml_tallocr_alloc(&alloc, t);
+            lw.weights[s][w] = t;
+
+            const int64_t n_expert = w->ne[2];
+            const size_t  expert_size = w->nb[2];
+            int64_t next = 0;
+            for (int64_t e = 0; e < n_expert; ) {
+                int64_t n = 0;
+                if (moe_cache) {
+                    beehive_nvtx_scope nvtx_d2d("lw_d2d_cache_copy");
+                    size_t admitted_n   = 0;
+                    size_t admitted_h2d = 0;
+                    const int64_t t_d2d_0 = expert_trace ? ggml_time_us() : 0;
+                    n = moe_cache->copy_or_admit_experts(bc, w, t, e, n_expert - 1, &admitted_n, &admitted_h2d);
+                    if (admitted_h2d > 0) {
+                        lw.batch_h2d_bytes += admitted_h2d;
+                    }
+                    if (n > 0) {
+                        lw.batch_d2d_bytes += (size_t) n * expert_size;
+                    }
+                    if (expert_trace) {
+                        const int64_t dt = ggml_time_us() - t_d2d_0;
+                        if (admitted_h2d > 0) {
+                            tr_delta.lw_upload_h2d_us    += dt;
+                            tr_delta.lw_upload_h2d_bytes += admitted_h2d;
+                        } else {
+                            tr_delta.lw_upload_d2d_us += dt;
+                        }
+                        if (n > 0) {
+                            tr_delta.lw_upload_d2d_bytes += (size_t) n * expert_size;
+                        }
+                    }
+                }
+                if (n > 0) {
+                    if (e > next) {
+                        const size_t miss_bytes = (size_t) (e - next) * expert_size;
+                        beehive_nvtx_scope nvtx_h2d("lw_h2d_miss_copy");
+                        const int64_t t_h2d_0 = expert_trace ? ggml_time_us() : 0;
+                        ggml_backend_tensor_set_async(bc, t,
+                                (const uint8_t *) w->data + (size_t) next * expert_size,
+                                (size_t) next * expert_size,
+                                miss_bytes);
+                        lw.batch_h2d_bytes += miss_bytes;
+                        if (expert_trace) {
+                            tr_delta.lw_upload_h2d_us    += ggml_time_us() - t_h2d_0;
+                            tr_delta.lw_upload_h2d_bytes += miss_bytes;
+                        }
+                    }
+                    e += n;
+                    next = e;
+                } else {
+                    e++;
+                }
+            }
+            if (next < n_expert) {
+                const size_t miss_bytes = (size_t) (n_expert - next) * expert_size;
+                beehive_nvtx_scope nvtx_h2d("lw_h2d_miss_copy");
+                const int64_t t_h2d_0 = expert_trace ? ggml_time_us() : 0;
+                ggml_backend_tensor_set_async(bc, t,
+                        (const uint8_t *) w->data + (size_t) next * expert_size,
+                        (size_t) next * expert_size,
+                        miss_bytes);
+                lw.batch_h2d_bytes += miss_bytes;
+                if (expert_trace) {
+                    tr_delta.lw_upload_h2d_us    += ggml_time_us() - t_h2d_0;
+                    tr_delta.lw_upload_h2d_bytes += miss_bytes;
+                }
+            }
+        }
+    }
+
+    ggml_backend_event_record(lw.ev_up[s].get(), bc);
+    if (expert_trace) {
+        beehive_lw_trace_record(this, tr_delta);
+    }
+}
+
+void llama_context::emit_lw_decode_window() {
+    if (!moe_cache || !lw_decode_window.active || lw_decode_window.emitted || lw_decode_window.tokens == 0) {
+        return;
+    }
+    synchronize();
+    const auto cur = moe_cache->get_stats();
+    const auto & base = lw_decode_window.base_stats;
+    const size_t d_hits_small  = cur.hits_small       >= base.hits_small       ? (cur.hits_small       - base.hits_small)       : 0;
+    const size_t d_miss_small  = cur.misses_small     >= base.misses_small     ? (cur.misses_small     - base.misses_small)     : 0;
+    const size_t d_bytes_small = cur.bytes_small      >= base.bytes_small      ? (cur.bytes_small      - base.bytes_small)      : 0;
+    const size_t d_hits_dev    = cur.device_lru_hits  >= base.device_lru_hits  ? (cur.device_lru_hits  - base.device_lru_hits)  : 0;
+    const size_t d_miss_dev    = cur.device_lru_misses>= base.device_lru_misses? (cur.device_lru_misses- base.device_lru_misses): 0;
+    const size_t d_bytes_dev   = cur.device_lru_bytes >= base.device_lru_bytes ? (cur.device_lru_bytes - base.device_lru_bytes) : 0;
+    const size_t hits         = d_hits_small + d_hits_dev;
+    const size_t misses       = d_miss_small + d_miss_dev;
+    const size_t lookups      = hits + misses;
+    const double hit_rate     = lookups > 0 ? (double) hits / (double) lookups : 0.0;
+    const double uploaded_mib = (double) (d_bytes_small + d_bytes_dev) / (1024.0 * 1024.0);
+    LLAMA_LOG_INFO("[BEEHIVE_DECODE_WINDOW] tokens=%zu lookups=%zu hits=%zu misses=%zu hit_rate=%.4f uploaded_mib=%.2f\n",
+            lw_decode_window.tokens, lookups, hits, misses, hit_rate, uploaded_mib);
+    lw_decode_window.emitted = true;
+    lw_decode_window.active  = false;
 }

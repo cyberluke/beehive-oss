@@ -94,9 +94,10 @@ static __device__ __forceinline__ float ggml_cuda_fattn_kvarn_portable_load_reso
     if (!ref.valid) {
         return 0.0f;
     }
-    const uint8_t * record = desc.records +
-        ((int64_t) ref.record_group * desc.n_record_heads + record_head) *
-            desc.record_bytes;
+    const uint8_t * record = ggml_cuda_fattn_kvarn_record_ptr(desc, ref.record_group, record_head);
+    if (record == nullptr) {
+        return 0.0f;
+    }
     const int rows = desc.value ? GGML_CUDA_FATTN_KVARN_DIM : desc.record_dim;
     const int cols = desc.value ? desc.record_dim : GGML_CUDA_FATTN_KVARN_DIM;
     const int payload_bytes = desc.record_dim * GGML_CUDA_FATTN_KVARN_DIM * desc.bits / 8;
@@ -597,9 +598,10 @@ static __global__ void ggml_cuda_fattn_kvarn_d64_gqa_kernel(
         const auto v_ref = ggml_cuda_fattn_kvarn_portable_resolve(v_desc, token);
         if (!k_ref.stage && k_ref.valid && k_ref.record_group != cached_k_group) {
             cached_k_group = k_ref.record_group;
-            k_record = k_desc.records +
-                ((int64_t) cached_k_group * k_desc.n_record_heads + k_desc.head_base) *
-                    k_desc.record_bytes;
+            k_record = ggml_cuda_fattn_kvarn_record_ptr(k_desc, cached_k_group, k_desc.head_base);
+            if (k_record == nullptr) {
+                return;
+            }
             const int payload_bytes = 64 * GGML_CUDA_FATTN_KVARN_DIM * k_desc.bits / 8;
             const half * scale_axis = (const half *) (k_record + payload_bytes);
             const half * zp_axis = scale_axis + 64;
@@ -613,9 +615,10 @@ static __global__ void ggml_cuda_fattn_kvarn_d64_gqa_kernel(
         }
         if (!v_ref.stage && v_ref.valid && v_ref.record_group != cached_v_group) {
             cached_v_group = v_ref.record_group;
-            v_record = v_desc.records +
-                ((int64_t) cached_v_group * v_desc.n_record_heads + v_desc.head_base) *
-                    v_desc.record_bytes;
+            v_record = ggml_cuda_fattn_kvarn_record_ptr(v_desc, cached_v_group, v_desc.head_base);
+            if (v_record == nullptr) {
+                return;
+            }
             const int payload_bytes = GGML_CUDA_FATTN_KVARN_DIM * 64 * v_desc.bits / 8;
             v_scale = (const half *) (v_record + payload_bytes);
             v_zp = v_scale + GGML_CUDA_FATTN_KVARN_DIM;

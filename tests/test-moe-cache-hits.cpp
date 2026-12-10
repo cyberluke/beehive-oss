@@ -919,6 +919,331 @@ static bool test_elastic_vmm_prefill_decode(ggml_backend_dev_t gpu_dev, ggml_bac
     return true;
 }
 
+struct lw_sim_scan_result {
+    size_t d2d_bytes      = 0;
+    size_t h2d_bytes      = 0;
+    size_t total_bytes    = 0;
+    size_t admitted       = 0;
+    double max_nmse       = 0.0;
+};
+
+static lw_sim_scan_result run_simulated_lw_scan(
+        llama_moe_cache * mc,
+        const llama_model * model,
+        ggml_backend_t gpu_be,
+        ggml_backend_buffer_type_t gpu_buft,
+        uint32_t n_layer) {
+    lw_sim_scan_result res;
+    std::vector<uint8_t> got_bytes;
+    std::vector<float> ref_f32;
+    std::vector<float> got_f32;
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const auto & layer = model->layers[il];
+        for (ggml_tensor * w : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+            if (w == nullptr) {
+                continue;
+            }
+            ggml_init_params gp = { ggml_tensor_overhead() * 2, nullptr, true };
+            ggml_context_ptr ctx_dst(ggml_init(gp));
+            ggml_tensor * dst = ggml_dup_tensor(ctx_dst.get(), w);
+            ggml_backend_buffer_ptr buf_dst(ggml_backend_buft_alloc_buffer(gpu_buft, ggml_nbytes(dst)));
+            GGML_ASSERT(buf_dst != nullptr);
+            dst->buffer = buf_dst.get();
+            dst->data   = ggml_backend_buffer_get_base(buf_dst.get());
+            ggml_backend_buffer_clear(buf_dst.get(), 0);
+
+            const int64_t n_expert    = w->ne[2];
+            const size_t  expert_size = w->nb[2];
+            res.total_bytes += ggml_nbytes(w);
+
+            int64_t next = 0;
+            for (int64_t e = 0; e < n_expert; ) {
+                size_t adm_n = 0;
+                size_t adm_h2d = 0;
+                const int64_t n = mc->copy_or_admit_experts(gpu_be, w, dst, e, n_expert - 1, &adm_n, &adm_h2d);
+                res.admitted  += adm_n;
+                res.h2d_bytes += adm_h2d;
+                if (n > 0) {
+                    res.d2d_bytes += (size_t) n * expert_size;
+                    if (e > next) {
+                        const size_t miss_bytes = (size_t) (e - next) * expert_size;
+                        ggml_backend_tensor_set_async(
+                                gpu_be, dst,
+                                (const uint8_t *) w->data + (size_t) next * expert_size,
+                                (size_t) next * expert_size,
+                                miss_bytes);
+                        res.h2d_bytes += miss_bytes;
+                    }
+                    e += n;
+                    next = e;
+                } else {
+                    e++;
+                }
+            }
+            if (next < n_expert) {
+                const size_t miss_bytes = (size_t) (n_expert - next) * expert_size;
+                ggml_backend_tensor_set_async(
+                        gpu_be, dst,
+                        (const uint8_t *) w->data + (size_t) next * expert_size,
+                        (size_t) next * expert_size,
+                        miss_bytes);
+                res.h2d_bytes += miss_bytes;
+            }
+
+            ggml_backend_synchronize(gpu_be);
+
+            const size_t nbytes = ggml_nbytes(w);
+            got_bytes.resize(nbytes);
+            ggml_backend_tensor_get(dst, got_bytes.data(), 0, nbytes);
+
+            const size_t nelem = (size_t) ggml_nelements(w);
+            ref_f32.resize(nelem);
+            got_f32.resize(nelem);
+            if (w->type == GGML_TYPE_F16) {
+                const ggml_fp16_t * src16 = (const ggml_fp16_t *) w->data;
+                const ggml_fp16_t * dst16 = (const ggml_fp16_t *) got_bytes.data();
+                for (size_t i = 0; i < nelem; ++i) {
+                    ref_f32[i] = ggml_fp16_to_fp32(src16[i]);
+                    got_f32[i] = ggml_fp16_to_fp32(dst16[i]);
+                }
+            } else if (w->type == GGML_TYPE_F32) {
+                std::memcpy(ref_f32.data(), w->data, nbytes);
+                std::memcpy(got_f32.data(), got_bytes.data(), nbytes);
+            } else {
+                GGML_ABORT("unexpected tensor type in lw scan test");
+            }
+            res.max_nmse = std::max(res.max_nmse, compute_nmse(ref_f32, got_f32));
+        }
+    }
+    return res;
+}
+
+static bool test_lw_cache_fixed(ggml_backend_dev_t gpu_dev, ggml_backend_dev_t cpu_dev) {
+    (void) cpu_dev;
+    // n_layers=8, n_experts=32 (256 total experts * 384 KiB = 96 MiB)
+    // cache = 50 MiB -> ~128 slots < 256 total experts
+    const uint32_t n_vocab = 128, n_ctx = 256, n_embd = 128, n_ff = 256, n_layer = 8, n_head = 4, n_head_kv = 2, n_expert = 32, n_expert_used = 2;
+    auto gguf = make_qwen3moe_gguf(n_vocab, n_ctx, n_embd, n_ff, n_layer, n_head, n_head_kv, n_expert, n_expert_used);
+
+    const llama_model_tensor_buft_override host_overrides[] = {
+        { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+
+    auto model_gpu   = init_test_model(gguf.get(), 404, { gpu_dev }, nullptr);
+    auto ctx_gpu     = init_test_context(model_gpu.get(), n_ctx, 32, 0, 0.0f);
+    auto model_fixed = init_test_model(gguf.get(), 404, { gpu_dev }, host_overrides);
+    auto ctx_fixed   = init_test_context(model_fixed.get(), n_ctx, 32, 50ull * 1024 * 1024, 0.0f);
+
+    llama_moe_cache * mc = ctx_fixed->get_moe_cache();
+    if (mc == nullptr) {
+        std::fprintf(stderr, "  [FAIL] test_lw_cache_fixed: moe_cache is null\n");
+        return false;
+    }
+
+    ggml_backend_ptr gpu_be(ggml_backend_dev_init(gpu_dev, nullptr));
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+
+    // Batch 0: lw_prepare populates evenly across 8 layers without exceeding active_slots
+    const size_t res0 = mc->lw_prepare(gpu_be.get(), LLAMA_LW_CACHE_FIXED);
+    const auto st0 = mc->get_lw_stats();
+    if (st0.active_slots == 0 || st0.active_slots >= n_layer * n_expert ||
+            res0 != st0.active_slots || st0.resident_slots != st0.active_slots ||
+            st0.admitted_count != st0.active_slots) {
+        std::fprintf(stderr, "  [FAIL] fixed lw_prepare state invalid: res=%zu active=%zu admitted=%zu\n",
+            res0, st0.active_slots, st0.admitted_count);
+        return false;
+    }
+
+    uint32_t min_k = n_expert, max_k = 0;
+    size_t sum_k = 0;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        uint32_t cnt = 0;
+        for (uint32_t e = 0; e < n_expert; ++e) {
+            if (mc->get_expert_slot((int32_t) il, (int32_t) e) >= 0) {
+                cnt++;
+            }
+        }
+        min_k = std::min(min_k, cnt);
+        max_k = std::max(max_k, cnt);
+        sum_k += cnt;
+    }
+    if (sum_k != st0.active_slots || (max_k - min_k) > 1) {
+        std::fprintf(stderr, "  [FAIL] fixed uneven population: sum=%zu active=%zu min_k=%u max_k=%u\n",
+            sum_k, st0.active_slots, min_k, max_k);
+        return false;
+    }
+
+    const auto scan0 = run_simulated_lw_scan(mc, model_fixed.get(), gpu_be.get(), gpu_buft, n_layer);
+    mc->lw_finish(gpu_be.get());
+    if (scan0.max_nmse > 1e-6 || scan0.admitted != 0) {
+        std::fprintf(stderr, "  [FAIL] fixed batch 0 scan failed: nmse=%.6e admitted=%zu\n",
+            scan0.max_nmse, scan0.admitted);
+        return false;
+    }
+
+    // Batch 1 & Batch 2: verify 0 prepare uploads, exact resident ratio H2D reduction, and NMSE < 1e-6
+    for (int b = 1; b <= 2; ++b) {
+        const size_t res_b = mc->lw_prepare(gpu_be.get(), LLAMA_LW_CACHE_FIXED);
+        const auto st_b = mc->get_lw_stats();
+        const auto scan_b = run_simulated_lw_scan(mc, model_fixed.get(), gpu_be.get(), gpu_buft, n_layer);
+        mc->lw_finish(gpu_be.get());
+
+        const size_t expected_h2d = scan_b.total_bytes - st_b.resident_bytes;
+        if (res_b != st0.active_slots || st_b.prepare_h2d_bytes != 0 || st_b.admitted_count != 0 ||
+                scan_b.max_nmse > 1e-6 || scan_b.d2d_bytes != st_b.resident_bytes ||
+                scan_b.h2d_bytes != expected_h2d) {
+            std::fprintf(stderr, "  [FAIL] fixed batch %d failed: res=%zu prep_h2d=%zu adm=%zu d2d=%zu (exp %zu) h2d=%zu (exp %zu) nmse=%.6e\n",
+                b, res_b, st_b.prepare_h2d_bytes, st_b.admitted_count,
+                scan_b.d2d_bytes, st_b.resident_bytes, scan_b.h2d_bytes, expected_h2d, scan_b.max_nmse);
+            return false;
+        }
+    }
+
+    // Verify real decode parity after lw_finish
+    double max_dec_nmse = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        const llama_token tok = (llama_token) ((i * 5 + 1) % n_vocab);
+        const auto ref = decode_single(ctx_gpu.get(), tok, i, n_vocab);
+        const auto got = decode_single(ctx_fixed.get(), tok, i, n_vocab);
+        max_dec_nmse = std::max(max_dec_nmse, compute_nmse(ref, got));
+    }
+    if (max_dec_nmse > 1e-6) {
+        std::fprintf(stderr, "  [FAIL] fixed post-lw decode NMSE=%.6e > 1e-6\n", max_dec_nmse);
+        return false;
+    }
+
+    const double h2d_cut_pct = 100.0 * (1.0 - (double) (scan0.total_bytes - st0.resident_bytes) / (double) scan0.total_bytes);
+    std::printf("  [PASS] LW FIXED policy: layers=%u experts=%u slots=%zu/%u (per-layer %u..%u), H2D cut=%.1f%%, scan_NMSE=%.2e, decode_NMSE=%.2e\n",
+        n_layer, n_expert, st0.active_slots, n_layer * n_expert, min_k, max_k, h2d_cut_pct, scan0.max_nmse, max_dec_nmse);
+    return true;
+}
+
+static bool test_lw_cache_admit(ggml_backend_dev_t gpu_dev, ggml_backend_dev_t cpu_dev) {
+    (void) cpu_dev;
+    // n_layers=8, n_experts=32 (256 total experts * 384 KiB = 96 MiB)
+    // cache = 50 MiB -> ~128 slots < 256 total experts
+    const uint32_t n_vocab = 128, n_ctx = 256, n_embd = 128, n_ff = 256, n_layer = 8, n_head = 4, n_head_kv = 2, n_expert = 32, n_expert_used = 2;
+    auto gguf = make_qwen3moe_gguf(n_vocab, n_ctx, n_embd, n_ff, n_layer, n_head, n_head_kv, n_expert, n_expert_used);
+
+    const llama_model_tensor_buft_override host_overrides[] = {
+        { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+
+    auto model_gpu   = init_test_model(gguf.get(), 505, { gpu_dev }, nullptr);
+    auto ctx_gpu     = init_test_context(model_gpu.get(), n_ctx, 32, 0, 0.0f);
+    auto model_admit = init_test_model(gguf.get(), 505, { gpu_dev }, host_overrides);
+    auto ctx_admit   = init_test_context(model_admit.get(), n_ctx, 32, 50ull * 1024 * 1024, 0.0f);
+
+    llama_moe_cache * mc = ctx_admit->get_moe_cache();
+    if (mc == nullptr) {
+        std::fprintf(stderr, "  [FAIL] test_lw_cache_admit: moe_cache is null\n");
+        return false;
+    }
+
+    ggml_backend_ptr gpu_be(ggml_backend_dev_init(gpu_dev, nullptr));
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+
+    // 1. Warm up protected_hot experts via 4 real decode tokens before lw prefill
+    double max_warm_nmse = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const llama_token tok = (llama_token) ((i * 7 + 3) % n_vocab);
+        const auto ref = decode_single(ctx_gpu.get(), tok, i, n_vocab);
+        const auto got = decode_single(ctx_admit.get(), tok, i, n_vocab);
+        max_warm_nmse = std::max(max_warm_nmse, compute_nmse(ref, got));
+    }
+    if (max_warm_nmse > 1e-6) {
+        std::fprintf(stderr, "  [FAIL] admit pre-lw decode NMSE=%.6e\n", max_warm_nmse);
+        return false;
+    }
+
+    // 2. Prepare ADMIT: syncs device_lru -> host and preserves protected_hot (crf >= 1.0f)
+    const size_t res_before = mc->lw_prepare(gpu_be.get(), LLAMA_LW_CACHE_ADMIT);
+    const auto st_prep = mc->get_lw_stats();
+    std::vector<std::pair<int32_t, int32_t>> hot_experts;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        for (uint32_t e = 0; e < n_expert; ++e) {
+            if (mc->get_expert_slot((int32_t) il, (int32_t) e) >= 0 &&
+                    mc->get_expert_crf((int32_t) il, (int32_t) e) >= 1.0f) {
+                hot_experts.emplace_back((int32_t) il, (int32_t) e);
+            }
+        }
+    }
+    if (hot_experts.empty() || st_prep.active_slots >= n_layer * n_expert ||
+            st_prep.admit_budget < n_expert ||
+            st_prep.admit_budget != st_prep.active_slots - hot_experts.size() ||
+            res_before != hot_experts.size()) {
+        std::fprintf(stderr, "  [FAIL] admit lw_prepare invalid: hot=%zu res=%zu budget=%zu active=%zu\n",
+            hot_experts.size(), res_before, st_prep.admit_budget, st_prep.active_slots);
+        return false;
+    }
+
+    // 3. Batch 0 simulated lw_upload scan: admits misses into free slots up to admit_budget without evicting hot or self-thrashing
+    const auto scan0 = run_simulated_lw_scan(mc, model_admit.get(), gpu_be.get(), gpu_buft, n_layer);
+    const auto st0 = mc->get_lw_stats();
+    if (scan0.max_nmse > 1e-6 || st0.admitted_count != st_prep.admit_budget || st0.resident_slots != st0.active_slots) {
+        std::fprintf(stderr, "  [FAIL] admit batch 0 failed: nmse=%.6e admitted=%zu (budget=%zu) res=%zu/%zu\n",
+            scan0.max_nmse, st0.admitted_count, st_prep.admit_budget, st0.resident_slots, st0.active_slots);
+        return false;
+    }
+    // Verify ALL protected_hot experts survived Batch 0
+    for (const auto & [il, e] : hot_experts) {
+        if (mc->get_expert_slot(il, e) < 0) {
+            std::fprintf(stderr, "  [FAIL] admit batch 0 evicted protected_hot expert (%d, %d)\n", il, e);
+            return false;
+        }
+    }
+    // Verify early-scan Layer 0 experts admitted in Batch 0 were NOT thrashed by later layers in Batch 0
+    for (uint32_t e = 0; e < n_expert; ++e) {
+        if (mc->get_expert_slot(0, (int32_t) e) < 0) {
+            std::fprintf(stderr, "  [FAIL] admit batch 0 thrashed early-scan layer 0 expert %u\n", e);
+            return false;
+        }
+    }
+    mc->lw_finish(gpu_be.get());
+
+    // 4. Batch 1 simulated lw_upload scan: verifies zero churn and exact H2D reduction
+    mc->lw_prepare(gpu_be.get(), LLAMA_LW_CACHE_ADMIT);
+    const auto scan1 = run_simulated_lw_scan(mc, model_admit.get(), gpu_be.get(), gpu_buft, n_layer);
+    const auto st1 = mc->get_lw_stats();
+    mc->lw_finish(gpu_be.get());
+
+    const size_t expected_b1_h2d = scan1.total_bytes - st1.resident_bytes;
+    if (scan1.max_nmse > 1e-6 || st1.admitted_count != 0 ||
+            scan1.d2d_bytes != st1.resident_bytes || scan1.h2d_bytes != expected_b1_h2d) {
+        std::fprintf(stderr, "  [FAIL] admit batch 1 failed: nmse=%.6e adm=%zu d2d=%zu (exp %zu) h2d=%zu (exp %zu)\n",
+            scan1.max_nmse, st1.admitted_count, scan1.d2d_bytes, st1.resident_bytes, scan1.h2d_bytes, expected_b1_h2d);
+        return false;
+    }
+
+    // 5. Post-lw_finish decode: verify device_lru immediately hits resident/admitted experts & NMSE < 1e-6
+    const auto stats_before_dec = mc->get_stats();
+    double max_dec_nmse = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        // Use fresh tokens not in the initial 4-token warmup (tokens 40..47)
+        const llama_token tok = (llama_token) (40 + i);
+        const auto ref = decode_single(ctx_gpu.get(), tok, 4 + i, n_vocab);
+        const auto got = decode_single(ctx_admit.get(), tok, 4 + i, n_vocab);
+        max_dec_nmse = std::max(max_dec_nmse, compute_nmse(ref, got));
+    }
+    const auto stats_after_dec = mc->get_stats();
+    const size_t dec_hits = (stats_after_dec.device_lru_hits - stats_before_dec.device_lru_hits) +
+                            (stats_after_dec.hits_small      - stats_before_dec.hits_small);
+    if (max_dec_nmse > 1e-6 || dec_hits == 0) {
+        std::fprintf(stderr, "  [FAIL] admit post-lw_finish decode failed: nmse=%.6e dec_hits=%zu\n",
+            max_dec_nmse, dec_hits);
+        return false;
+    }
+
+    std::printf("  [PASS] LW ADMIT policy: hot_protected=%zu, b0_admitted=%zu/%zu, resident=%zu/%u, b1_h2d=%.2f/%.2f MiB, post_dec_hits=%zu, scan_NMSE=%.2e, dec_NMSE=%.2e\n",
+        hot_experts.size(), st0.admitted_count, st_prep.admit_budget, st0.resident_slots, n_layer * n_expert,
+        scan1.h2d_bytes / (1024.0 * 1024.0), scan1.total_bytes / (1024.0 * 1024.0),
+        dec_hits, std::max(scan0.max_nmse, scan1.max_nmse), max_dec_nmse);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -953,6 +1278,8 @@ int main(int argc, char ** argv) {
         ok &= test_full_cache_zero_split_exact(gpu_dev, cpu_dev);
         ok &= test_device_lru_graph_and_wide64(gpu_dev, cpu_dev);
         ok &= test_elastic_vmm_prefill_decode(gpu_dev, cpu_dev);
+        ok &= test_lw_cache_fixed(gpu_dev, cpu_dev);
+        ok &= test_lw_cache_admit(gpu_dev, cpu_dev);
     }
     ok &= test_e2e_moe_cache(gpu_dev, cpu_dev, bench_only);
 

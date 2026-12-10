@@ -264,11 +264,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             }
             // Structured KVarN records do not participate in cross-context
             // sharing, so cache_mem_other and share are intentionally omitted.
+            const uint32_t req_kv_resident = llama_kv_resident_scope::current();
             return std::make_unique<llama_kv_cache_kvarn>(
                     model, hparams, cache_kvarn, offload, unified,
                     size, n_seq_max, n_batch, n_ubatch, 1,
                     n_swa, swa_type, layer_filter, reuse,
-                    exact_tokens, tail_type, exact_requested, tail_rollback_tokens);
+                    exact_tokens, tail_type, exact_requested, tail_rollback_tokens,
+                    req_kv_resident);
         }
 
         if (auto * kvarn_other = dynamic_cast<llama_kv_cache_kvarn *>(cache_mem_other)) {

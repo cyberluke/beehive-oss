@@ -105,6 +105,10 @@ struct common_speculative_draft_params {
 
     // Optional active target sampler (used by draft-suffix for LLGuidance / GBNF hooks).
     common_sampler * smpl = nullptr;
+
+    // skip the drafter catch-up for this sequence in the next process() call
+    // set by the caller, draft() does not reset it
+    bool skip_catchup = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

@@ -487,6 +487,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL main
         ARGS --test-qsa-kv-rows -s 12345
     )
+    llama_test(
+        test-llama-archs
+        NAME test-kvarn-tier-parity
+        LABEL main
+        ARGS --test-kvarn-tier -s 12345
+    )
 
     # Retain the full legacy recurrent architecture sweep alongside the consolidated suite.
     llama_test(
