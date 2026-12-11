@@ -22,6 +22,12 @@
 
 </div>
 
+> **Long-Context Qwen4-35B-A3B Highlight (RTX 4090, 24 GB)**
+>
+> - **Beehive vs. Strata 0.1.77 · 512K · p95 warm TTFT:** `0.56–0.68 s` vs. `68.02–81.73 s` (**~100× lower latency**)
+> - **512K interleaved · side-request TTFT:** `0.67 s` vs. `3.83 s` (**5.7×**) · **Max visible gap:** `1.39 s` vs. `6.38 s` (**4.6×**)
+> - **E2E wall time:** `512K` `193.97 s` vs. `180.82 s` (ABBA mean) · `1M` `583.66 s` vs. `598.86 s` (1 run per engine)
+
 ---
 
 ## Stop throwing away good hardware for cloud subscriptions
