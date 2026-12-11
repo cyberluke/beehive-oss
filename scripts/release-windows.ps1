@@ -89,10 +89,20 @@ if ($Edition -eq 'oss') {
         'ggml-cpu-zen4'
     )
 
+    $ossTargets = @(
+        'llama-server', 'llama-cli', 'llama-bench', 'llama-perplexity',
+        'llama-quantize', 'llama-mtmd-cli', 'llama-gguf-split', 'llama-tokenize',
+        'llama-completion', 'llama-fit-params', 'llama-imatrix', 'llama-batched-bench',
+        'llama-tts', 'llama-app', 'ggml-cuda', 'ggml-vulkan',
+        'ggml-cpu-x64', 'ggml-cpu-sse42', 'ggml-cpu-sandybridge', 'ggml-cpu-haswell',
+        'ggml-cpu-skylakex', 'ggml-cpu-cannonlake', 'ggml-cpu-cascadelake',
+        'ggml-cpu-icelake', 'ggml-cpu-alderlake', 'ggml-cpu-arrowlake'
+    )
+
     if (-not $SkipBuild) {
         Sync-VersionInCache $repoRoot $mainBuildDir $productVer
         Write-Host "==> Incremental build: $mainBuildDir (-j $Jobs)..."
-        & cmake --build $mainBuildDir --parallel $Jobs
+        & cmake --build $mainBuildDir --parallel $Jobs --target @ossTargets
         if ($LASTEXITCODE -ne 0) { throw "Build failed in $mainBuildDir" }
 
         if (Test-Path (Join-Path $clangCpuDir 'build.ninja')) {
@@ -111,9 +121,14 @@ if ($Edition -eq 'oss') {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
     $mainBin = Join-Path $mainBuildDir 'bin'
+    $excludeStage = @(
+        'beehive-numa-matrix.exe', 'beehive-open64-race.exe', 'beehive-win-vnni-race.exe',
+        'beehive-rsr-screen.exe', 'beehive-results.exe', 'beehive-mtmd-debug.exe',
+        'beehive-llava-cli.exe', 'beehive-gemma3-cli.exe', 'beehive-minicpmv-cli.exe', 'beehive-qwen2vl-cli.exe'
+    )
     $payloadExts = @('.exe', '.dll')
     Get-ChildItem -LiteralPath $mainBin -File | Where-Object {
-        $_.Extension -in $payloadExts
+        ($_.Extension -in $payloadExts) -and ($_.Name -notin $excludeStage)
     } | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $stageDir -Force
     }
@@ -159,8 +174,13 @@ if ($Edition -eq 'oss') {
         if (-not (Test-Path $wixExe)) { throw 'wix.exe not found' }
         $msiOut = Join-Path $DistRoot "beehive-oss-v$productVer-windows-x64.msi"
         Write-Host "==> Building MSI installer: $msiOut..."
-        & $wixExe build $wxsPath -d "BinDir=$stageDir" -o $msiOut
-        if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+        Push-Location (Split-Path -Parent $wxsPath)
+        try {
+            & $wixExe build (Split-Path -Leaf $wxsPath) -d "BinDir=$stageDir" -o $msiOut
+            if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+        } finally {
+            Pop-Location
+        }
         if (-not $SkipSign) {
             & $signScript -MsiPath $msiOut
             if ($LASTEXITCODE -ne 0) { throw 'Azure MSI signing failed' }
