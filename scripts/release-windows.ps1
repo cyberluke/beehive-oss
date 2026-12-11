@@ -160,7 +160,7 @@ if ($Edition -eq 'oss') {
         if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $stageDir $sub) -Recurse -Force }
     }
 
-    # --- 5. Sign payloads with Azure Artifact Signing (NAI2 / NAIPublic) ---
+    # --- 5. Sign payloads with Azure Artifact Signing ---
     if (-not $SkipSign) {
         & $signScript -BinDir $stageDir
         if ($LASTEXITCODE -ne 0) { throw 'Azure payload signing failed' }

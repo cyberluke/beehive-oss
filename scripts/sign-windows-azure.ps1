@@ -1,18 +1,22 @@
 # Authenticode-sign Beehive Windows binaries (.exe, .dll) and optional .msi
-# using Azure Artifact Signing (NAI2 / NAIPublic).
+# using Azure Artifact Signing. Configure via parameters or AZURE_CODESIGNING_* env vars.
 [CmdletBinding()]
 param(
     [string]$BinDir = '',
     [string[]]$Files = @(),
     [string]$MsiPath = '',
-    [string]$Endpoint = 'https://plc.codesigning.azure.net/',
-    [string]$AccountName = 'NAI2',
-    [string]$ProfileName = 'NAIPublic',
-    [string]$ExpectedOid = '1.3.6.1.4.1.311.97.407695125.916501784.65740412.670524888',
+    [string]$Endpoint = $env:AZURE_CODESIGNING_ENDPOINT,
+    [string]$AccountName = $env:AZURE_CODESIGNING_ACCOUNT,
+    [string]$ProfileName = $env:AZURE_CODESIGNING_PROFILE,
+    [string]$ExpectedOid = $env:AZURE_CODESIGNING_EKU_OID,
     [string]$TimestampUrl = 'http://timestamp.acs.microsoft.com'
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $Endpoint -or -not $AccountName -or -not $ProfileName) {
+    throw 'Azure Artifact Signing requires -Endpoint/-AccountName/-ProfileName or AZURE_CODESIGNING_ENDPOINT/ACCOUNT/PROFILE env vars.'
+}
 
 # Redistributables already signed by Microsoft or NVIDIA must not be re-signed.
 $skipPrefixes = @(
